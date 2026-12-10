@@ -1,0 +1,179 @@
+From cb2e8b66a3a98fb2f2113d4ded9bf4b9de1be912 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 04:51:21 -0800
+Subject: [PATCH 13/18] metal: reuse MoE prefill ID-map between adjacent gate and up projections
+
+The mat-mat MUL_MAT_ID path builds a row map (tile descriptors + compact entry list) from the ids tensor and the expert count only, in the extra memory after the node's output, and zeroes the rows of ids == -1. The gate and up projections of a MoE layer are adjacent nodes over the same ids tensor, so the second one rebuilt an identical map and put a barrier between the two matmuls. When the encoded node right before dispatched a map in this encoder (ctx-local state set only after its map0 dispatch, consumed by the borrower) over the same ids tensor and expert count, the second node reads the first node's map, skips map0, still runs its own zero kernel, and, for a contiguous output, takes no barrier before its matmul. The memory ranges tracker gets the first node's allocation as a source range.
+
+Measured (M3 Max, 5 pairs vs base 1978e74936cd, exact lane): decode-short +0.13% (SE 0.30), decode-10k -0.01% (SE 0.52), prefill-10k +0.66% (SE 0.06), decode-mtp +0.33% (SE 0.27). [noisy: decode-10k]
+
+Candidate: astra-024-moe-reuse-id-map
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp |  2 +-
+ ggml/src/ggml-metal/ggml-metal-common.h   |  3 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 88 +++++++++++++++++++++--
+ 3 files changed, 85 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 313a5a284..478410d6b 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -243,7 +243,7 @@ static ggml_mem_range ggml_mem_range_from_tensor_dst(const ggml_tensor * tensor)
+     return ggml_mem_range_from_tensor(tensor, MEM_RANGE_TYPE_DST);
+ }
+ 
+-static bool ggml_mem_ranges_add_src(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
++bool ggml_mem_ranges_add_src(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
+     GGML_ASSERT(tensor);
+ 
+     ggml_mem_range mr = ggml_mem_range_from_tensor_src(tensor);
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index 68c1e8718..104c3aa0f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -39,6 +39,9 @@ void ggml_mem_ranges_reset(ggml_mem_ranges_t mrs);
+ // add src or dst ranges to track
+ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+ 
++// add the whole allocation of a tensor (including the extra memory of its buffer type) as a src range
++bool ggml_mem_ranges_add_src(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
++
+ // return false if:
+ // - new src range overlaps with any existing dst range
+ // - new dst range overlaps with any existing range (src or dst)
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 9cf149e6f..ab71e6653 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -112,6 +112,10 @@ struct ggml_metal_op {
+     bool use_concurrency;
+     bool use_capture;
+ 
++    // the last MUL_MAT_ID that dispatched a row map in this encoder and its node index, for the next node to borrow
++    const ggml_tensor * map_node = nullptr;
++    int                 map_idx  = -1;
++
+     int debug_graph;
+ 
+ private:
+@@ -3619,6 +3623,58 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
+     return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + ne02);
+ }
+ 
++// the map built by the mat-mat path of a MUL_MAT_ID depends on the ids and the expert count only. when the node encoded
++// right before idx is a MUL_MAT_ID that built its map in this encoder (ctx->map_node, set only after it dispatched map0) over
++// the same ids tensor and expert count, that map, in the extra memory after its output, is the one idx needs: the map is
++// complete before the barrier that precedes the matmul of the node that built it, and nothing was encoded since. the
++// state is consumed here, so a map is lent once, and any other encoded node drops it by moving idx on
++static const ggml_tensor * ggml_metal_op_mul_mat_id_map_lender(ggml_metal_op_t ctx, int idx) {
++    const ggml_tensor * lender = ctx->map_node;
++    const int lender_idx       = ctx->map_idx;
++
++    ctx->map_node = nullptr;
++    ctx->map_idx  = -1;
++
++    if (lender == nullptr || lender_idx + 1 != idx || ctx->node(idx - 1) != lender) {
++        return nullptr;
++    }
++
++    const ggml_tensor * op = ctx->node(idx);
++
++    if (lender->src[2] != op->src[2] || lender->src[0]->ne[2] != op->src[0]->ne[2] ||
++        ggml_metal_op_mul_mat_id_extra_tpe(lender) != ggml_metal_op_mul_mat_id_extra_tpe(op) ||
++        ggml_metal_op_mul_mat_id_extra_ids(lender) != ggml_metal_op_mul_mat_id_extra_ids(op) ||
++        lender->buffer == nullptr || op->buffer == nullptr) {
++        return nullptr;
++    }
++
++    // the map must lie inside the allocation of the node that built it ...
++    const uint64_t map0 = (uint64_t) lender->data + ggml_nbytes(lender);
++    const uint64_t map1 = map0 + ggml_metal_op_mul_mat_id_extra_tpe(lender) + ggml_metal_op_mul_mat_id_extra_ids(lender);
++
++    if (map1 > (uint64_t) lender->data + ggml_backend_buft_get_alloc_size(lender->buffer->buft, lender)) {
++        return nullptr;
++    }
++
++    // ... and nothing this node touches may overlap it, which includes the allocator giving this node memory of the lender
++    const auto overlaps = [&](uint64_t p0, uint64_t p1) {
++        return p0 < map1 && map0 < p1;
++    };
++
++    if (overlaps((uint64_t) op->data, (uint64_t) op->data + ggml_backend_buft_get_alloc_size(op->buffer->buft, op))) {
++        return nullptr;
++    }
++
++    for (int i = 0; i < 3; ++i) {
++        const ggml_tensor * src = op->src[i];
++        if (src && overlaps((uint64_t) src->data, (uint64_t) src->data + ggml_nbytes(src))) {
++            return nullptr;
++        }
++    }
++
++    return lender;
++}
++
+ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -3663,14 +3719,17 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+         //    default: break;
+         //}
+ 
+-        // extra buffers for intermediate id mapping
+-        ggml_metal_buffer_id bid_tpe = bid_dst;
+-        bid_tpe.offs += ggml_nbytes(op);
++        // extra buffers for intermediate id mapping, in the node that built the map
++        const ggml_tensor * map_owner = ggml_metal_op_mul_mat_id_map_lender(ctx, idx);
++        const ggml_tensor * map_op    = map_owner ? map_owner : op;
++
++        ggml_metal_buffer_id bid_tpe = ggml_metal_get_buffer_id(map_op);
++        bid_tpe.offs += ggml_nbytes(map_op);
+ 
+         ggml_metal_buffer_id bid_ids = bid_tpe;
+-        bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
++        bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(map_op);
+ 
+-        {
++        if (map_owner == nullptr) {
+             ggml_metal_kargs_mul_mm_id_map0 args = {
+                 ne10,
+                 ne11, // n_expert_used (bcast)
+@@ -3719,8 +3778,12 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+             ggml_metal_encoder_dispatch_threadgroups(enc, ne20, ne21, 1, 32, 1, 1);
+         }
+ 
+-        // this barrier is always needed because the next kernel has to wait for the id maps to be computed
+-        ggml_metal_op_concurrency_reset(ctx);
++        // the next kernel has to wait for the id maps to be computed. a borrowed map was finished before the barrier
++        // that precedes the node that built it, so only the zeroing is left to order against the matmul: both address
++        // rows of a contiguous output the same way, and the map has no entry for a row with id -1, the only one zeroed
++        if (map_owner == nullptr || !ggml_is_contiguous(op)) {
++            ggml_metal_op_concurrency_reset(ctx);
++        }
+ 
+         {
+             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
+@@ -3761,7 +3824,18 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+ 
+             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+         }
++
++        if (map_owner) {
++            // this node reads the map in the extra memory of the node that built it
++            ggml_mem_ranges_add_src(ctx->mem_ranges, map_owner);
++        } else {
++            ctx->map_node = op;
++            ctx->map_idx  = idx;
++        }
+     } else {
++        ctx->map_node = nullptr;
++        ctx->map_idx  = -1;
++
+         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
+ 
+         const int nr0 = pipeline.nr0;
+-- 
+2.54.0 (Apple Git-157)
+

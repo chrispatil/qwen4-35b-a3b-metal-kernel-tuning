@@ -1,0 +1,312 @@
+From 4d71c2039357735dafbbd80c76a31493d87bc2ce Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 05:15:42 -0800
+Subject: [PATCH 14/18] metal: fuse recurrent conv state CONCAT, CPY, SSM_CONV and SILU on decode
+
+Each of the 30 linear-attention layers encodes, per decode token, MUL_MAT(qkvz) | barrier | CONCAT(state[3,C], x^T[1,C]) | barrier | CPY(last 3 columns -> state cell) || SSM_CONV+SILU (C=8192). In steady-state decode traces: the four nodes are consecutive in the encoder in 29 of 30 layers (the 30th straddles a 256-node chunk boundary); CONCAT and CPY each start a barrier group, SSM_CONV runs concurrently with the CPY. One thread per channel does all of it: loads s0,s1,s2 (state cell) and x, stores float4(s0,s1,s2,x) to the concat result, stores (s1,s2,x) to the cell, and computes the table's SSM_CONV+SILU expression on the same float4. Removes one barrier and two dispatches per layer (~29 barriers, ~58 dispatches per token). Encoder-only match in ggml_metal_op_concat, like the kept gdn-gate / scale-silu / hc chains: the fusion table, graph packer, reorder and alloc deps are untouched. Not a table entry because (a) in the raw graph the CPY and the SSM_CONV are separated by the zero-size FILL/GET_ROWS/CPY/VIEW nodes of build_rs(ssm state), which the encoder drops but the packer (ggml_metal_fusion_max) and add_alloc_deps (raw ops_all match) keep, so one op list cannot match in both phases without a skip-empty rule and a >16 raw span; (b) a table entry would change packing and alloc lifetimes of every graph (prompt, MTP, other models) and must be re-gated for all of them; (c) the order is already produced by the reorder with no help. Files: ggml-metal-ops.cpp (matcher + encode, hook at the top of ggml_metal_op_concat), kernels/ssm.metal (kernel_state_conv_f32), ggml-metal-device.cpp/.h (pipeline getter), ggml-metal-impl.h (kargs).
+
+Measured (M3 Max, 5 pairs vs base cb2e8b66a3a9, exact lane): decode-short +2.26% (SE 0.28), decode-10k +1.15% (SE 0.61), prefill-10k -0.05% (SE 0.06), decode-mtp -0.38% (SE 0.29). [noisy: decode-10k]
+
+Candidate: astra-025-concat-state-conv
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  11 ++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |   6 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 165 ++++++++++++++++++++++
+ ggml/src/ggml-metal/kernels/ssm.metal     |  43 ++++++
+ 5 files changed, 226 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index d53249b00..436d51b4e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -683,6 +683,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_state_conv(ggml_metal_library_t lib) {
++    const char * name = "kernel_state_conv_f32";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan(ggml_metal_library_t lib, const ggml_tensor * op, bool tail)  {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index ac41e6d18..9d6aab2e8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -172,6 +172,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_1d (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_2d (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_col2im_1d         (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_state_conv          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_snake             (ggml_metal_library_t lib, enum ggml_type type);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_mm        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 39a7023d2..c25b53b20 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1014,6 +1014,12 @@ typedef struct {
+     uint64_t nb2;
+ } ggml_metal_kargs_ssm_conv;
+ 
++typedef struct {
++    int64_t  nr;
++    uint64_t nb_x;
++    uint64_t nb_w;
++} ggml_metal_kargs_state_conv;
++
+ typedef struct {
+     int64_t  d_state;
+     int64_t  d_inner;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index ab71e6653..94181dcc4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -570,7 +570,13 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+     return res;
+ }
+ 
++static int ggml_metal_op_state_conv(ggml_metal_op_t ctx, int idx);
++
+ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
++    if (const int n = ggml_metal_op_state_conv(ctx, idx)) {
++        return n;
++    }
++
+     ggml_tensor * op = ctx->node(idx);
+ 
+     ggml_metal_library_t lib = ctx->lib;
+@@ -1195,6 +1201,165 @@ static int ggml_metal_op_scale_silu(ggml_metal_op_t ctx, int idx) {
+     return 2;
+ }
+ 
++// the conv state step of a recurrent layer for one decode token: CONCAT(state [3, C], x^T [1, C]) -> CPY of the last 3
++// columns of the result into the state cell -> SSM_CONV -> SILU, as one dispatch with a thread per channel. the concat
++// result and the cell are written in full, the raw SSM_CONV result is not (as in the table's SSM_CONV + SILU fusion).
++// this is decided here only: the fusion table, the graph optimizer's grouping and the alloc deps stay as they are, the
++// four nodes must be consecutive in this encoder, and nothing is fused where the table fuses the concat or the copy.
++struct ggml_metal_state_conv {
++    ggml_metal_kargs_state_conv args;
++
++    const ggml_tensor * st;
++    const ggml_tensor * x;
++    const ggml_tensor * w;
++    const ggml_tensor * cat;
++    const ggml_tensor * cell;
++    const ggml_tensor * dst;
++};
++
++static bool ggml_metal_op_match_state_conv(ggml_metal_op_t ctx, int idx, ggml_metal_state_conv & c) {
++    if (!ctx->use_fusion() || idx + 4 > ctx->n_nodes()) {
++        return false;
++    }
++
++    const ggml_tensor * cat  = ctx->node(idx);
++    const ggml_tensor * cpy  = ctx->node(idx + 1);
++    const ggml_tensor * conv = ctx->node(idx + 2);
++    const ggml_tensor * un   = ctx->node(idx + 3);
++
++    if (cat->op != GGML_OP_CONCAT || cpy->op != GGML_OP_CPY || conv->op != GGML_OP_SSM_CONV || un->op != GGML_OP_UNARY) {
++        return false;
++    }
++
++    for (int j = 0; j < 4; ++j) {
++        if ((ctx->node(idx + j)->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++            return false;
++        }
++    }
++
++    // the table's SSM_CONV + SILU pair starts at the conv node (it checks the silu, its other users and its memory), and
++    // no table fusion starts at the concat or the copy
++    int n_conv = 1;
++    int n_cat  = 1;
++    int n_cpy  = 1;
++    const ggml_metal_fusion * fusion = ctx->can_fuse(idx + 2, GGML_METAL_FUSION_FULL, &n_conv);
++    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_SSM_CONV_SILU || n_conv != 2 ||
++            ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_cat) || ctx->can_fuse(idx + 1, GGML_METAL_FUSION_FULL, &n_cpy)) {
++        return false;
++    }
++
++    const ggml_tensor * st = cat->src[0];
++    const ggml_tensor * x  = cat->src[1];
++    const ggml_tensor * cv = cpy->src[0];
++    const ggml_tensor * w  = conv->src[1];
++
++    if (ggml_get_op_params_i32(cat, 0) != 0 || conv->src[0] != cat) {
++        return false;
++    }
++
++    // the copied columns are the last 3 of the 4 of the concat, which is built from a state of 3 columns and one new column
++    if (cv->op != GGML_OP_VIEW || cv->view_src != cat || cv->view_offs != sizeof(float) ||
++            cv->nb[0] != sizeof(float) || cv->nb[1] != cat->nb[1]) {
++        return false;
++    }
++
++    const int64_t nr = cat->ne[1];
++
++    const auto shape = [](const ggml_tensor * t, int64_t ne0, int64_t ne1) {
++        return t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == 1 && t->ne[3] == 1;
++    };
++
++    if (nr <= 0 || nr > INT32_MAX - 31 || !shape(cat, 4, nr) || !shape(st, 3, nr) || !shape(x, 1, nr) || !shape(cv, 3, nr) ||
++            !shape(cpy, 3*nr, 1) || !shape(w, 4, nr) || !shape(conv, nr, 1) || !shape(un, nr, 1)) {
++        return false;
++    }
++
++    for (const ggml_tensor * t : { st, x, cv, w, cat, cpy, un }) {
++        if (t->type != GGML_TYPE_F32 || !t->data) {
++            return false;
++        }
++    }
++
++    if (!ggml_is_contiguous(cat) || !ggml_is_contiguous(st) || !ggml_is_contiguous(cpy) || !ggml_is_contiguous(w) ||
++            !ggml_is_contiguous(un)) {
++        return false;
++    }
++
++    if (!ggml_metal_op_gdn_f4_ok(cat, cat->nb[1]) || !ggml_metal_op_gdn_f4_ok(w, w->nb[1])) {
++        return false;
++    }
++
++    // a thread reads the 3 floats of its channel of the state and writes the same 3 floats of the cell: the cell is the state
++    // itself, or does not touch it. the concat and silu results and the cell do not touch any other tensor of the chain
++    if (st->data != cpy->data && ggml_metal_op_overlap(st, cpy)) {
++        return false;
++    }
++
++    for (const ggml_tensor * t : { st, x, w, cpy, un }) {
++        if (ggml_metal_op_overlap(cat, t)) {
++            return false;
++        }
++    }
++
++    for (const ggml_tensor * t : { st, x, w, cpy }) {
++        if (ggml_metal_op_overlap(un, t)) {
++            return false;
++        }
++    }
++
++    for (const ggml_tensor * t : { x, w }) {
++        if (ggml_metal_op_overlap(cpy, t)) {
++            return false;
++        }
++    }
++
++    c.st   = st;
++    c.x    = x;
++    c.w    = w;
++    c.cat  = cat;
++    c.cell = cpy;
++    c.dst  = un;
++
++    c.args = {
++        /*.nr   =*/ nr,
++        /*.nb_x =*/ x->nb[1],
++        /*.nb_w =*/ w->nb[1],
++    };
++
++    return true;
++}
++
++static int ggml_metal_op_state_conv(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_state_conv c;
++
++    if (!ggml_metal_op_match_state_conv(ctx, idx, c)) {
++        return 0;
++    }
++
++    ggml_metal_op_gdn_chain_barrier(ctx, idx, 4);
++
++    auto pipeline = ggml_metal_library_get_pipeline_state_conv(ctx->lib);
++
++    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
++    ggml_metal_encoder_set_bytes   (ctx->enc, &c.args, sizeof(c.args), 0);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.st),   1);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.x),    2);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.w),    3);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.cat),  4);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.cell), 5);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.dst),  6);
++
++    const int nth = std::min(32, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++
++    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (int) ((c.args.nr - 1)/nth + 1), 1, 1, nth, 1, 1);
++
++    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
++        GGML_LOG_DEBUG("%s: fuse: CONCAT + CPY + SSM_CONV + UNARY\n", __func__);
++    }
++
++    return 4;
++}
++
+ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index 6628e845c..b2bc91d26 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -239,6 +239,49 @@ kernel void kernel_ssm_conv_f32_f32_tokens_4(
+     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+ }
+ 
++// One decode token of a recurrent conv layer, one thread per channel: CONCAT(state [3, nr], x [nr]) into cat [4, nr], the
++// last 3 columns of cat copied into the state cell, and the SSM_CONV of cat with the weights w [4, nr] followed by SILU.
++// state and cell are the same memory or disjoint, and each thread reads and writes only its own 3 floats. The
++// convolution and the silu are the expressions of kernel_ssm_conv_f32_f32_4 with the silu constant set.
++kernel void kernel_state_conv_f32(
++        constant ggml_metal_kargs_state_conv & args,
++        device const char  * state,
++        device const char  * x,
++        device const char  * w,
++        device       float * cat,
++        device       float * cell,
++        device       float * dst,
++        uint tpig[[thread_position_in_grid]]) {
++    const int64_t ir = tpig;
++
++    if (ir >= args.nr) {
++        return;
++    }
++
++    device const float * s = (device const float *) state + 3*ir;
++
++    const float s0 = s[0];
++    const float s1 = s[1];
++    const float s2 = s[2];
++    const float x0 = *(device const float *) (x + ir*args.nb_x);
++
++    const float4 sv = float4(s0, s1, s2, x0);
++
++    ((device float4 *) cat)[ir] = sv;
++
++    cell[3*ir + 0] = s1;
++    cell[3*ir + 1] = s2;
++    cell[3*ir + 2] = x0;
++
++    device const float4 * c = (device const float4 *) (w + ir*args.nb_w);
++
++    float sumf = 0.0f;
++
++    sumf += dot(sv, c[0]);
++
++    dst[ir] = sumf/(1.0f + exp(-sumf));
++}
++
+ // ref: ggml.c:ggml_compute_forward_ssm_scan_f32, Mamba-2 part
+ // Optimized version: reduces redundant memory loads by having one thread load shared values
+ // TAIL == false is the whole-sequence / decode path: token_offset folds away at compile time.
+-- 
+2.54.0 (Apple Git-157)
+

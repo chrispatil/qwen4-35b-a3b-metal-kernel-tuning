@@ -1,0 +1,452 @@
+From 0067c17527fa6b41704433787cdcb99ee16b110e Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:09:51 -0800
+Subject: [PATCH 16/18] metal: fuse GDN output RMS_NORM+MUL, SIGMOID gate and HC inject chain
+
+Every GDN layer ends with [RMS_NORM+MUL(w) 'norm-N' (stock fuse 2)] -> UNARY sigmoid(z) -> UNARY sigmoid(inject) -> MUL(normed, sig z) -> SCALE(2, sig inj) -> linear_attn_out matvec. The inject chain (2*sigmoid, feeds the HC_POST) is already concurrent with other nodes, so folding it alone removes no barrier (009: 117 dispatches/39 barriers removed, measured -0.15+-0.35 / -0.49+-0.46). What stays serial is the barrier between the norm and the gate multiply. This patch encodes the six nodes with one new kernel that copies the stock kernel_rms_norm_mul_f32_4 (same reduction, same thread count taken from the stock pipeline; declines if the new pipeline cannot run that many threads) and, per element, computes sigmoid(z) and normed*sig(z) in the thread that holds the normed value; the threads of row i01==0 compute the inject chain. All stock stores are kept: nw (the MUL output), sz, mo, si, sc. Trace (in steady-state decode traces, 4 graphs, 120 GDN sites): 116/120 sites are a contiguous 6-node span (the 4 misses are layer 1 split by a command-buffer chunk boundary; the matcher declines there). Observed barrier groups per site: 68 sites 1 barrier in the span after the norm (MUL group), 48 sites 2 (sigmoid group and MUL group). Per decode token (~29 sites): -116 dispatches, -41 barriers (about -5.6% of dispatches, -3.3% of barriers of that trace). 025 (kept, +2.26% decode-short) removed 58 dispatches/29 barriers for comparison. Attention layers are not covered (no norm before their gate).
+
+Measured (M3 Max, 5 pairs vs base 502201d01721, exact lane): decode-short -0.39% (SE 0.22), decode-10k -0.41% (SE 0.47), prefill-10k +0.41% (SE 0.03), decode-mtp +0.09% (SE 0.16). [noisy: decode-10k]
+
+Candidate: astra-031-norm-gate-hc
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  13 ++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |   9 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 254 ++++++++++++++++++++++
+ ggml/src/ggml-metal/kernels/norm.metal    |  94 ++++++++
+ 5 files changed, 371 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 9bd91749d..dd08f3acb 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2972,6 +2972,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gate(ggml_me
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_gate_hc(ggml_metal_library_t lib) {
++    const char * name = "kernel_rms_norm_mul_gate_hc_f32_4";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    res.smem = 32*sizeof(float);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_silu_back(ggml_metal_library_t lib, const ggml_tensor * op) {
+     assert(op->op == GGML_OP_SILU_BACK);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 9d6aab2e8..8f661627a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -131,6 +131,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gate          (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_gate_hc      (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu, bool per_token);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index c25b53b20..52306d9b9 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -707,6 +707,15 @@ typedef struct {
+     float    scale;
+ } ggml_metal_kargs_norm;
+ 
++typedef struct {
++    int32_t  n4b;
++    uint64_t nb_z1;
++    uint64_t nb_z2;
++    uint64_t nb_inj;
++    float    scale;
++    float    bias;
++} ggml_metal_kargs_norm_gate_hc;
++
+ typedef struct {
+     int32_t  ne00;
+     int32_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 94181dcc4..e3f3285fb 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5699,9 +5699,263 @@ int ggml_metal_op_group_norm(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// RMS_NORM + MUL(weights), the stock fusion of two nodes, followed by the output gate of a gated delta net layer and the
++// hyper-connection scatter weights: SIGMOID(z), MUL(normed, .) and SCALE(SIGMOID(inj)), as the four nodes are encoded after the
++// norm, in any order of the two unary and of the MUL and the SCALE nodes. one dispatch computes all six: the norm rows run the
++// stock reduction with the stock thread count, and each element of the gate chain is computed by the thread that holds it
++struct ggml_metal_norm_gate_hc {
++    ggml_metal_kargs_norm         args;
++    ggml_metal_kargs_norm_gate_hc gargs;
++
++    const ggml_metal_fusion * fusion;
++
++    const ggml_tensor * x;
++    const ggml_tensor * w;
++    const ggml_tensor * nw;
++    const ggml_tensor * z;
++    const ggml_tensor * sz;
++    const ggml_tensor * mo;
++    const ggml_tensor * inj;
++    const ggml_tensor * si;
++    const ggml_tensor * sc;
++};
++
++static bool ggml_metal_op_match_norm_gate_hc(ggml_metal_op_t ctx, int idx, ggml_metal_norm_gate_hc & c) {
++    if (!ctx->use_fusion() || idx + 6 > ctx->n_nodes()) {
++        return false;
++    }
++
++    const ggml_tensor * rn = ctx->node(idx);
++    const ggml_tensor * nw = ctx->node(idx + 1);
++
++    if (rn->op != GGML_OP_RMS_NORM || nw->op != GGML_OP_MUL) {
++        return false;
++    }
++
++    // exactly the stock fusion of the two
++    int n = 1;
++    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_NORM_MUL || n != 2) {
++        return false;
++    }
++
++    const ggml_tensor * x = rn->src[0];
++    const ggml_tensor * w = nw->src[0] == rn ? nw->src[1] : nw->src[0];
++
++    const ggml_tensor * u0 = ctx->node(idx + 2);
++    const ggml_tensor * u1 = ctx->node(idx + 3);
++    const ggml_tensor * c0 = ctx->node(idx + 4);
++    const ggml_tensor * c1 = ctx->node(idx + 5);
++
++    if (!ggml_metal_op_gdn_is_unary(u0, GGML_UNARY_OP_SIGMOID) || !ggml_metal_op_gdn_is_unary(u1, GGML_UNARY_OP_SIGMOID)) {
++        return false;
++    }
++
++    const ggml_tensor * mo = c0->op == GGML_OP_MUL ? c0 : c1;
++    const ggml_tensor * sc = mo == c0 ? c1 : c0;
++
++    if (mo->op != GGML_OP_MUL || sc->op != GGML_OP_SCALE || mo->src[0] != nw) {
++        return false;
++    }
++
++    const ggml_tensor * sz = mo->src[1];
++    if (sz != u0 && sz != u1) {
++        return false;
++    }
++
++    const ggml_tensor * si = sz == u0 ? u1 : u0;
++    if (sc->src[0] != si) {
++        return false;
++    }
++
++    const ggml_tensor * z   = sz->src[0];
++    const ggml_tensor * inj = si->src[0];
++
++    if (!x || !w || !z || !inj) {
++        return false;
++    }
++
++    for (const ggml_tensor * t : { x, w, z, inj }) {
++        if (t == rn || t == nw || t == u0 || t == u1 || t == mo || t == sc) {
++            return false;
++        }
++    }
++
++    for (const ggml_tensor * t : { rn, x, w, nw, z, sz, mo, inj, si, sc }) {
++        if (t->type != GGML_TYPE_F32) {
++            return false;
++        }
++    }
++
++    // [head_v_dim, heads, tokens] rows of float4. inj and the scatter weights are [hc, tokens]
++    const int64_t ne0 = x->ne[0];
++
++    if (ne0 % 4 != 0 || ne0/4 > INT32_MAX || x->ne[3] != 1 || x->nb[0] != sizeof(float) || !ggml_are_same_shape(rn, x) ||
++            !ggml_is_contiguous(rn) || !ggml_is_contiguous(nw) || !ggml_are_same_shape(nw, x) ||
++            !ggml_is_contiguous(mo) || !ggml_are_same_shape(mo, x) || !ggml_is_contiguous(sz) || !ggml_are_same_shape(sz, x)) {
++        return false;
++    }
++
++    if (w->ne[0] != ne0 || w->nb[0] != sizeof(float) || w->ne[1] <= 0 || w->ne[2] <= 0 || w->ne[3] <= 0) {
++        return false;
++    }
++
++    if (!ggml_are_same_shape(z, x) || z->nb[0] != sizeof(float) || z->nb[1] != ne0*sizeof(float)) {
++        return false;
++    }
++
++    if (inj->ne[0] % 4 != 0 || inj->ne[0]/4 > INT32_MAX - 1024 || inj->ne[1] != x->ne[2] || inj->ne[2] != 1 || inj->ne[3] != 1 || inj->nb[0] != sizeof(float) ||
++            !ggml_are_same_shape(si, inj) || !ggml_is_contiguous(si) || !ggml_are_same_shape(sc, inj) || !ggml_is_contiguous(sc)) {
++        return false;
++    }
++
++    if (!ggml_metal_op_gdn_f4_ok(x, x->nb[1]) || x->nb[2] % 16 != 0 ||
++        !ggml_metal_op_gdn_f4_ok(w, w->nb[1]) || w->nb[2] % 16 != 0 || w->nb[3] % 16 != 0 ||
++        !ggml_metal_op_gdn_f4_ok(z, z->nb[1]) || z->nb[2] % 16 != 0 ||
++        !ggml_metal_op_gdn_f4_ok(inj, inj->nb[1]) ||
++        !ggml_metal_op_gdn_f4_ok(nw, 16) || !ggml_metal_op_gdn_f4_ok(sz, 16) || !ggml_metal_op_gdn_f4_ok(mo, 16) ||
++        !ggml_metal_op_gdn_f4_ok(si, 16) || !ggml_metal_op_gdn_f4_ok(sc, 16)) {
++        return false;
++    }
++
++    // memory. the threads of one element read, then store, its values: nw may share memory with x, and mo with nw or sz,
++    // element for element, as the stock kernels allow. every other result is disjoint from every input and from every other
++    // result; the scatter weights are computed by other threads than the rest, si and sc share memory only with each other
++    if (!ggml_metal_op_gdn_mem_ok(x, nw) || !ggml_metal_op_gdn_mem_ok(nw, mo) || !ggml_metal_op_gdn_mem_ok(sz, mo) ||
++            !ggml_metal_op_gdn_mem_ok(si, sc)) {
++        return false;
++    }
++
++    for (const ggml_tensor * t : { w, z, inj }) {
++        for (const ggml_tensor * r : { nw, sz, mo, si, sc }) {
++            if (ggml_metal_op_gdn_overlap(t, r)) {
++                return false;
++            }
++        }
++    }
++
++    // x is overwritten only by nw, or by mo when x, nw and mo are the same elements
++    for (const ggml_tensor * r : { sz, mo, si, sc }) {
++        if (ggml_metal_op_gdn_overlap(x, r) &&
++                !(r == mo && ggml_metal_op_gdn_same_mem(x, nw) && ggml_metal_op_gdn_same_mem(nw, mo))) {
++            return false;
++        }
++    }
++
++    const ggml_tensor * a[3] = { nw, sz, mo };
++    for (int i = 0; i < 3; ++i) {
++        if (ggml_metal_op_gdn_overlap(a[i], si) || ggml_metal_op_gdn_overlap(a[i], sc)) {
++            return false;
++        }
++    }
++    if (ggml_metal_op_gdn_overlap(nw, sz)) {
++        return false;
++    }
++
++    if (!ggml_metal_op_gdn_chain_plain(ctx, idx + 2, 4)) {
++        return false;
++    }
++
++    float eps;
++    memcpy(&eps, rn->op_params, sizeof(float));
++
++    c.fusion = fusion;
++    c.x   = x;
++    c.w   = w;
++    c.nw  = nw;
++    c.z   = z;
++    c.sz  = sz;
++    c.mo  = mo;
++    c.inj = inj;
++    c.si  = si;
++    c.sc  = sc;
++
++    c.args = {
++        /*.ne00   =*/ (int32_t) ne0,
++        /*.ne00_t =*/ (int32_t) (ne0/4),
++        /*.nb1    =*/ rn->nb[1],
++        /*.nb2    =*/ rn->nb[2],
++        /*.nb3    =*/ rn->nb[3],
++        /*.eps    =*/ eps,
++        /*.nef1   =*/ { (int32_t) x->ne[1], (int32_t) w->ne[1], 1 },
++        /*.nef2   =*/ { (int32_t) x->ne[2], (int32_t) w->ne[2], 1 },
++        /*.nef3   =*/ { (int32_t) x->ne[3], (int32_t) w->ne[3], 1 },
++        /*.nbf1   =*/ { x->nb[1], w->nb[1], 0 },
++        /*.nbf2   =*/ { x->nb[2], w->nb[2], 0 },
++        /*.nbf3   =*/ { x->nb[3], w->nb[3], 0 },
++        /*.scale  =*/ 1.0f,
++    };
++
++    c.gargs = {
++        /*.n4b    =*/ (int32_t) (inj->ne[0]/4),
++        /*.nb_z1  =*/ z->nb[1],
++        /*.nb_z2  =*/ z->nb[2],
++        /*.nb_inj =*/ inj->nb[1],
++        /*.scale  =*/ ggml_get_op_params_f32(sc, 0),
++        /*.bias   =*/ ggml_get_op_params_f32(sc, 1),
++    };
++
++    return true;
++}
++
++static int ggml_metal_op_norm_gate_hc(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_norm_gate_hc c;
++
++    if (!ggml_metal_op_match_norm_gate_hc(ctx, idx, c)) {
++        return 0;
++    }
++
++    // the thread count of the stock kernel_rms_norm_mul_f32_4: it sets the order of the reduction
++    auto stock = ggml_metal_library_get_pipeline_norm(ctx->lib, ctx->node(idx), 2);
++
++    int nth = 32;
++    while (nth < c.args.ne00_t && nth < ggml_metal_pipeline_max_theads_per_threadgroup(stock)) {
++        nth *= 2;
++    }
++    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(stock));
++    nth = std::min(nth, (c.args.ne00_t + 31)/32*32);
++
++    auto pipeline = ggml_metal_library_get_pipeline_norm_gate_hc(ctx->lib);
++
++    if (nth > ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
++        return 0;
++    }
++
++    ctx->count_fusions(c.fusion);
++
++    ggml_metal_op_gdn_chain_barrier(ctx, idx, 6);
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &c.args,  sizeof(c.args),  0);
++    ggml_metal_encoder_set_bytes   (enc, &c.gargs, sizeof(c.gargs), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c.x),   2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c.w),   3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c.nw),  4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c.z),   5);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c.sz),  6);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c.mo),  7);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c.inj), 8);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c.si),  9);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c.sc),  10);
++
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, c.x->ne[1], c.x->ne[2], c.x->ne[3], nth, 1, 1);
++
++    return 6;
++}
++
+ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    if (op->op == GGML_OP_RMS_NORM) {
++        if (const int n = ggml_metal_op_norm_gate_hc(ctx, idx)) {
++            return n;
++        }
++    }
++
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+diff --git a/ggml/src/ggml-metal/kernels/norm.metal b/ggml/src/ggml-metal/kernels/norm.metal
+index 983d9b5cb..95ccaec11 100644
+--- a/ggml/src/ggml-metal/kernels/norm.metal
++++ b/ggml/src/ggml-metal/kernels/norm.metal
+@@ -183,6 +183,100 @@ template [[host_name("kernel_rms_norm_f32_4")]]         kernel kernel_rms_norm_f
+ template [[host_name("kernel_rms_norm_mul_f32_4")]]     kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 2>;
+ template [[host_name("kernel_rms_norm_mul_add_f32_4")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 3>;
+ 
++// the lane shuffle keeps the value stored in the stock chain as a boundary: the multiply that follows is not combined with the
++// expression that produced it. a precaution, not a guarantee about the compiler
++inline float4 ggml_metal_norm_gate_opaque(float4 v, ushort lane) {
++    return float4(simd_shuffle(v[0], lane), simd_shuffle(v[1], lane), simd_shuffle(v[2], lane), simd_shuffle(v[3], lane));
++}
++
++// the gated output of a gated delta net layer, in one dispatch (the encoder runs it with the thread count of the stock
++// kernel_rms_norm_mul_f32_4):
++//   nw = rms_norm(x)*w      the stock kernel_rms_norm_mul_f32_4 (reduction and expressions copied)
++//   sz = sigmoid(z), mo = nw*sz
++//   si = sigmoid(inj), sw = scale*si + bias   (the hyper-connection scatter weights, done by the threads of row i01 == 0)
++// every result of the stock chain is stored. nw, sz and mo are the elements of one thread
++kernel void kernel_rms_norm_mul_gate_hc_f32_4(
++        constant ggml_metal_kargs_norm         & args,
++        constant ggml_metal_kargs_norm_gate_hc & g,
++        device const char * src0,
++        device const char * src1,
++        device       char * nw,
++        device const char * z,
++        device       char * sz,
++        device       char * mo,
++        device const char * inj,
++        device       char * si,
++        device       char * sw,
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    if (sgitg == 0) {
++        shmem_f32[tiisg] = 0.0f;
++    }
++
++    const int i01 = tgpig.x;
++    const int i02 = tgpig.y;
++    const int i03 = tgpig.z;
++
++    device const float4 * x = (device const float4 *) (src0 + i03*args.nbf3[0] + i02*args.nbf2[0] + i01*args.nbf1[0]);
++
++    device const float4 * f0 = (device const float4 *) (src1 + (i03%args.nef3[1])*args.nbf3[1] + (i02%args.nef2[1])*args.nbf2[1] + (i01%args.nef1[1])*args.nbf1[1]);
++
++    float sumf = 0.0f;
++
++    // parallel sum
++    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
++        sumf += dot(x[i00], x[i00]);
++    }
++    sumf = simd_sum(sumf);
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiisg == 0) {
++        shmem_f32[sgitg] = sumf;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    sumf = shmem_f32[tiisg];
++    sumf = simd_sum(sumf);
++
++    const float mean  = sumf/args.ne00;
++    const float scale = 1.0f/sqrt(mean + args.eps);
++
++    // the rows of the results are dense, in the order of (i01, i02)
++    const ulong off = ((ulong) i02*args.nef1[0] + i01)*args.ne00_t*sizeof(float4);
++
++    device       float4 * y  = (device       float4 *) (nw + i03*args.nb3 + i02*args.nb2 + i01*args.nb1);
++    device const float4 * zr = (device const float4 *) (z  + i02*g.nb_z2 + i01*g.nb_z1);
++
++    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
++        const float4 v = (x[i00]*scale)*f0[i00];
++        const float4 s = 1 / (1 + exp(-zr[i00]));
++
++        const float4 m = ggml_metal_norm_gate_opaque(v, tiisg) * ggml_metal_norm_gate_opaque(s, tiisg);
++
++        y[i00] = v;
++        ((device float4 *) (sz + off))[i00] = s;
++        ((device float4 *) (mo + off))[i00] = m;
++    }
++
++    if (i01 == 0) {
++        for (int i4 = tpitg.x; i4 < g.n4b; i4 += ntg.x) {
++            const float4 xi = ((device const float4 *) (inj + i02*g.nb_inj))[i4];
++            const float4 s  = 1 / (1 + exp(-xi));
++
++            const float4 w = g.scale * ggml_metal_norm_gate_opaque(s, tiisg) + g.bias;
++
++            ((device float4 *) (si + (ulong) i02*g.n4b*sizeof(float4)))[i4] = s;
++            ((device float4 *) (sw + (ulong) i02*g.n4b*sizeof(float4)))[i4] = w;
++        }
++    }
++}
++
+ template <typename T0, typename T>
+ kernel void kernel_l2_norm_impl(
+         constant ggml_metal_kargs_l2_norm & args,
+-- 
+2.54.0 (Apple Git-157)
+

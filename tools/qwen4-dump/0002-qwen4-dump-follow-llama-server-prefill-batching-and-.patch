@@ -1,0 +1,766 @@
+From 3da0b9af5732c06e93c470c2b68f33bb71c7a973 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 10:48:19 -0800
+Subject: [PATCH 2/3] qwen4-dump: follow llama-server prefill batching and
+ checkpoints, -np 1 default, completion marker, identity fields
+
+Written-by: Claude Sonnet 5.5 (Anthropic)
+Reviewed-by: GPT-6.1 Terra (OpenAI)
+---
+ tools/qwen4-dump/qwen4-dump.cpp | 543 ++++++++++++++++++++++++--------
+ 1 file changed, 406 insertions(+), 137 deletions(-)
+
+diff --git a/tools/qwen4-dump/qwen4-dump.cpp b/tools/qwen4-dump/qwen4-dump.cpp
+index ebaa5cecf..62180196a 100644
+--- a/tools/qwen4-dump/qwen4-dump.cpp
++++ b/tools/qwen4-dump/qwen4-dump.cpp
+@@ -1,16 +1,21 @@
+ // llama-qwen4-dump: streaming logit fixtures for the Qwen4 Metal gate.
+ //
+-// Runs a teacher-forced fixture through the llama.cpp C API (no cb_eval, no tensor callbacks, the graph is the
+-// one llama-server builds) and writes, per recorded position, the SHA-256 of the raw f32 logit row, the NLL of
+-// the next token, the top-1 id, the top-1 minus top-2 logit margin and a non-finite flag. Full rows are written
+-// only for positions given to --save-rows.
++// Runs a teacher-forced fixture through the llama.cpp C API (no cb_eval, no tensor callbacks) and writes, per
++// recorded position, the SHA-256 of the raw f32 logit row, the NLL of the next token, the top-1 id, the top-1 minus
++// top-2 logit margin and a non-finite flag. Full rows are written only for positions given to --save-rows.
+ //
+-// Context flags are the ones of llama-server (common_params, LLAMA_EXAMPLE_SERVER, same auto n_parallel = 4 +
+-// kv_unified handling), so -m, -c, -b, -ub, -ngl, -fa, -np ... work as there.
++// Context flags are llama-server's (common_params, LLAMA_EXAMPLE_SERVER). The default is -np 1 (one slot, no unified
++// KV), as the gate uses; pass -np N to change it.
++//
++// prefill-decode follows llama-server's batching of a cold, single-slot completion request: the same batch
++// boundaries (n_batch, the checkpoint splits at 4 + n_ubatch and 4 tokens before the end, the splits before user
++// messages), the same context-checkpoint state reads, output requested for the last prompt token only, and
++// llama_synchronize only after calls that request output. See server-context.cpp, update_slots().
+ //
+ // SHA-256 is the public-domain implementation vendored for llama-gguf-hash (vendor/hash, Igor Pavlov).
+ 
+ #include "arg.h"
++#include "chat.h"
+ #include "common.h"
+ #include "log.h"
+ #include "llama.h"
+@@ -22,8 +27,9 @@ extern "C" {
+ 
+ #include <nlohmann/json.hpp>
+ 
++#include <sys/stat.h>
++
+ #include <algorithm>
+-#include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdio>
+@@ -31,7 +37,9 @@ extern "C" {
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
++#include <map>
+ #include <set>
++#include <stdexcept>
+ #include <string>
+ #include <vector>
+ 
+@@ -46,57 +54,89 @@ extern "C" {
+ namespace fs = std::filesystem;
+ using json = nlohmann::ordered_json;
+ 
++static const int FORMAT_VERSION = 2;
++
+ static const char * USAGE =
+-    "usage: llama-qwen4-dump -m MODEL --ids FILE --out DIR --mode MODE [fixture options] [llama-server flags] [--save-rows SPEC FILE]\n"
++    "usage: llama-qwen4-dump -m MODEL --ids FILE --out DIR --mode MODE [fixture options] [llama-server flags] [--save-rows SPEC NAME]\n"
+     "\n"
+     "  --ids FILE        JSON list of token ids (used as is, no BOS added)\n"
+     "  --ids-key KEY     if FILE is a JSON object, use the list under KEY\n"
+-    "  --out DIR         output directory: header.json, positions.tsv, timing.json\n"
++    "  --out DIR         output directory; must not exist or be empty. Written: header.json, positions.tsv,\n"
++    "                    timing.json, [rows], complete.json (last; lists the SHA-256 of every file)\n"
+     "  --mode prefill-decode\n"
+-    "      --n-prefill N   prefill ids[0:N] in batches of -b tokens, logits for the last row only\n"
++    "      --n-prefill N   prefill ids[0:N] the way llama-server does for a cold single-slot request, logits for the last row only\n"
+     "      --n-decode  K   then feed ids[N:N+K] one token per llama_process call (logits each step)\n"
+     "      records: position N-1, then N..N+K-1\n"
+     "  --mode chunks\n"
+     "      --chunk U       feed ids in chunks of exactly U tokens, logits for every row; -ub is set to U, -b to max(U, n_parallel)\n"
+     "      --n-tokens T    number of ids to use (default all; must be a multiple of U)\n"
+     "      records: every position 0..T-1\n"
+-    "  --save-rows SPEC FILE   also write the f32 rows of positions SPEC (e.g. 0-3,299,310-312) to FILE,\n"
+-    "                          with the index FILE.idx.json (off by default)\n"
++    "      --chat-spans    the request is a chat request: break the prefill before user messages (message spans from the Qwen\n"
++    "                      chat delimiters), as llama-server does after applying a chat template; default: raw /completion\n"
++    "  --save-rows SPEC NAME   also write the f32 rows of positions SPEC (e.g. 0-3,299,310-312) to DIR/NAME,\n"
++    "                          with the index DIR/NAME.idx.json (off by default)\n"
+     "\n"
+-    "Context flags (-c, -b, -ub, -ngl, -fa, -np, ...) are llama-server's; see llama-server --help.\n"
+-    "Exit codes: 0 ok, 1 bad arguments, 2 model load failed, 3 decode failed.\n";
++    "Context flags (-c, -b, -ub, -ngl, -fa, -np, ...) are llama-server's; see llama-server --help. Default -np 1.\n"
++    "Exit codes: 0 ok, 1 bad arguments or output directory, 2 model load failed, 3 decode failed, 4 output write failed.\n";
+ 
+ struct opts {
+-    std::string ids_file, ids_key, out_dir, mode, save_spec, save_file;
++    std::string ids_file, ids_key, out_dir, mode, save_spec, save_name;
+     int n_prefill = -1, n_decode = -1, chunk = -1, n_tokens = -1;
++    bool chat_spans = false;
+ };
+ 
+ static int64_t now_us() { return llama_time_us(); }
+ 
+-static std::string sha256_file(const fs::path & p) {
++static std::string to_hex(const unsigned char * d, size_t n) {
++    static const char hex[] = "0123456789abcdef";
++    std::string out;
++    for (size_t i = 0; i < n; i++) {
++        out += hex[d[i] >> 4];
++        out += hex[d[i] & 15];
++    }
++    return out;
++}
++
++static std::string sha256_file(const fs::path & p, int64_t * n_bytes = nullptr) {
+     sha256_t ctx;
+     sha256_init(&ctx);
+     std::ifstream f(p, std::ios::binary);
+     if (!f) {
+-        return "unreadable";
++        throw std::runtime_error("cannot read " + p.string());
+     }
+     std::vector<char> buf(1 << 20);
++    int64_t total = 0;
+     while (f) {
+         f.read(buf.data(), buf.size());
+         const std::streamsize n = f.gcount();
+         if (n > 0) {
+             sha256_update(&ctx, (const unsigned char *) buf.data(), (size_t) n);
++            total += n;
+         }
+     }
++    if (f.bad()) {
++        throw std::runtime_error("read error on " + p.string());
++    }
+     unsigned char dig[SHA256_DIGEST_SIZE];
+     sha256_final(&ctx, dig);
+-    static const char hex[] = "0123456789abcdef";
+-    std::string out;
+-    for (unsigned char c : dig) {
+-        out += hex[c >> 4];
+-        out += hex[c & 15];
++    if (n_bytes) {
++        *n_bytes = total;
++    }
++    return to_hex(dig, sizeof(dig));
++}
++
++// writes a whole file and checks every step
++static void write_file(const fs::path & p, const std::string & data) {
++    FILE * f = fopen(p.c_str(), "wb");
++    if (!f) {
++        throw std::runtime_error("cannot create " + p.string());
++    }
++    const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
++    const bool ok_flush = fflush(f) == 0;
++    const bool ok_close = fclose(f) == 0;
++    if (!ok || !ok_flush || !ok_close) {
++        throw std::runtime_error("write failed: " + p.string());
+     }
+-    return out;
+ }
+ 
+ static fs::path exe_path() {
+@@ -106,7 +146,7 @@ static fs::path exe_path() {
+     if (_NSGetExecutablePath(buf, &n) == 0) {
+         return fs::canonical(buf);
+     }
+-    return {};
++    throw std::runtime_error("cannot find the executable");
+ #else
+     return fs::canonical("/proc/self/exe");
+ #endif
+@@ -213,6 +253,81 @@ static std::vector<int32_t> load_ids(const opts & o) {
+     return ids;
+ }
+ 
++// the log lines that say which graph-affecting settings the context ended up with
++struct log_capture {
++    std::map<std::string, std::string> ctx_params;  // "llama_context: key = value" of the last context created
++    std::vector<std::string>           resolved;    // "resolve_fused_ops: ..." lines (Flash Attention, fused ops) of that context
++};
++static log_capture g_log;
++
++static void log_cb(enum ggml_log_level level, const char * text, void * user_data) {
++    const std::string t(text);
++    if (t.rfind("llama_context: ", 0) == 0) {
++        const size_t eq = t.find(" = ");
++        if (eq != std::string::npos) {
++            auto trim = [](std::string v) {
++                while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) {
++                    v.pop_back();
++                }
++                size_t b = 0;
++                while (b < v.size() && v[b] == ' ') {
++                    b++;
++                }
++                return v.substr(b);
++            };
++            const std::string key = trim(t.substr(15, eq - 15));
++            const std::string val = trim(t.substr(eq + 3));
++            if (key == "n_seq_max") {  // first line of the block: a new context
++                g_log.ctx_params.clear();
++                g_log.resolved.clear();
++            }
++            if (key.find(' ') == std::string::npos) {  // skips the buffer-size lines
++                g_log.ctx_params[key] = val;
++            }
++        }
++    } else if (t.rfind("resolve_fused_ops: ", 0) == 0) {
++        std::string l = t;
++        while (!l.empty() && l.back() == '\n') {
++            l.pop_back();
++        }
++        g_log.resolved.push_back(l);
++    }
++    common_log_default_callback(level, text, user_data);
++}
++
++// shard files of a split GGUF "<prefix>-00001-of-0000N.gguf"
++static std::vector<fs::path> model_shards(const std::string & path) {
++    std::vector<fs::path> out;
++    const std::string tail = "-of-";
++    const size_t p = path.rfind(tail);
++    const size_t dash = p == std::string::npos ? std::string::npos : path.rfind('-', p - 1);
++    if (p != std::string::npos && dash != std::string::npos && path.size() >= p + 4 + 5 + 5 && path.substr(path.size() - 5) == ".gguf") {
++        const int n = std::stoi(path.substr(p + 4, path.size() - 5 - (p + 4)));
++        const std::string prefix = path.substr(0, dash);
++        for (int i = 1; i <= n; i++) {
++            char buf[64];
++            snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", i, n);
++            out.push_back(prefix + buf);
++        }
++    } else {
++        out.push_back(path);
++    }
++    return out;
++}
++
++static json file_stat(const fs::path & p) {
++    struct stat st;
++    if (stat(p.c_str(), &st) != 0) {
++        throw std::runtime_error("cannot stat " + p.string());
++    }
++#if defined(__APPLE__)
++    const int64_t mtime_ns = (int64_t) st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
++#else
++    const int64_t mtime_ns = (int64_t) st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
++#endif
++    return { { "name", p.filename().string() }, { "size", (int64_t) st.st_size }, { "mtime_ns", mtime_ns } };
++}
++
+ int main(int argc, char ** argv) {
+     opts o;
+     std::vector<char *> rest = { argv[0] };
+@@ -236,7 +351,8 @@ int main(int argc, char ** argv) {
+             } else if (a == "--n-decode")   { o.n_decode  = std::stoi(val());
+             } else if (a == "--chunk")      { o.chunk     = std::stoi(val());
+             } else if (a == "--n-tokens")   { o.n_tokens  = std::stoi(val());
+-            } else if (a == "--save-rows")  { o.save_spec = val(); o.save_file = val();
++            } else if (a == "--chat-spans") { o.chat_spans = true;
++            } else if (a == "--save-rows")  { o.save_spec = val(); o.save_name = val();
+             } else {
+                 rest.push_back(argv[i]);
+             }
+@@ -250,14 +366,21 @@ int main(int argc, char ** argv) {
+         if (o.mode == "chunks" && o.chunk < 1) {
+             throw std::invalid_argument("chunks needs --chunk >= 1");
+         }
++        if (!o.save_name.empty() && (o.save_name.find('/') != std::string::npos || o.save_name == "." || o.save_name == "..")) {
++            throw std::invalid_argument("--save-rows NAME is a file name inside --out, not a path");
++        }
+     } catch (const std::exception & e) {
+         fprintf(stderr, "error: %s\n\n%s", e.what(), USAGE);
+         return 1;
+     }
+ 
++    const fs::path out(o.out_dir);
+     std::vector<int32_t> ids;
+     std::set<int64_t>    save_pos;
+     try {
++        if (fs::exists(out) && (!fs::is_directory(out) || !fs::is_empty(out))) {
++            throw std::runtime_error("output directory " + o.out_dir + " exists and is not empty; use a new directory");
++        }
+         ids = load_ids(o);
+         if (!o.save_spec.empty()) {
+             save_pos = parse_positions(o.save_spec);
+@@ -269,21 +392,20 @@ int main(int argc, char ** argv) {
+ 
+     common_params params;
+     common_init();
++    llama_log_set(log_cb, nullptr);
+     if (!common_params_parse((int) rest.size(), rest.data(), params, LLAMA_EXAMPLE_SERVER)) {
+         return 1;
+     }
+-    // the same defaults as server_prepare_params()
++    // gate default: one slot, no unified KV (llama-server -np 1)
+     if (params.n_parallel < 0) {
+-        params.n_parallel = 4;
+-        params.kv_unified = true;
++        params.n_parallel = 1;
++        params.kv_unified = false;
+     }
+     if (o.mode == "chunks") {
+-        // the ubatch is the chunk; the logical batch must also hold one output per sequence (output_reserve asserts n_seq_max <= n_batch)
+         params.n_ubatch = o.chunk;
+         params.n_batch  = std::max(o.chunk, params.n_parallel);
+     }
+ 
+-    // fixture geometry
+     int64_t n_fed;  // ids fed to the model
+     if (o.mode == "prefill-decode") {
+         n_fed = (int64_t) o.n_prefill + o.n_decode;
+@@ -301,6 +423,18 @@ int main(int argc, char ** argv) {
+     const int64_t n_used = std::min<int64_t>((int64_t) ids.size(), n_fed + 1);  // +1: the target of the last fed token
+     ids.resize(n_used);
+ 
++    if (!params.lora_adapters.empty()) {
++        fprintf(stderr, "error: LoRA adapters are not supported by the gate fixtures\n");
++        return 1;
++    }
++
++    try {
++        fs::create_directories(out);
++    } catch (const std::exception & e) {
++        fprintf(stderr, "error: cannot create %s: %s\n", o.out_dir.c_str(), e.what());
++        return 1;
++    }
++
+     const int64_t t_start = now_us();
+     llama_backend_init();
+     llama_numa_init(params.numa);
+@@ -311,6 +445,10 @@ int main(int argc, char ** argv) {
+         fprintf(stderr, "error: failed to load the model or create the context\n");
+         return 2;
+     }
++
++    // what llama-server does after creating the context (server-context.cpp, load_model)
++    const common_context_seq_rm_type seq_rm_type = common_context_can_seq_rm(ctx);
++    const int32_t n_swa = params.swa_full ? 0 : llama_model_n_swa(model);
+     const int64_t t_loaded = now_us();
+ 
+     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+@@ -324,24 +462,41 @@ int main(int argc, char ** argv) {
+     const int32_t n_batch  = (int32_t) llama_n_batch(ctx);
+     const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx);
+ 
++    // message spans of the prompt, from the delimiters of the Qwen chat parser (common/parsers/qwen3-coder.cpp)
++    common_chat_msg_spans spans;
++    if (o.mode == "prefill-decode" && o.chat_spans) {
++        common_chat_msg_delimiters delims = {
++            { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
++            { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" },
++            { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         },
++            { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                },
++            { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
++            { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
++        };
++        delims.tokenize(llama_model_get_vocab(model));
++        spans = delims.split(llama_tokens(ids.begin(), ids.begin() + o.n_prefill));
++    }
++    const int32_t last_user_pos = spans.last_user_message_pos();
++
+     std::vector<record>  recs;
+-    std::vector<json>    batches;  // [first_pos, n_tokens, n_outputs]
+-    std::vector<int64_t> rows_saved_pos;
++    std::vector<json>    batches;
+     std::vector<json>    rows_index;
++    std::vector<json>    checkpoints_made;
+     FILE * rows_fp = nullptr;
++    int64_t rows_off = 0;
+     if (!save_pos.empty()) {
+-        rows_fp = fopen(o.save_file.c_str(), "wb");
++        rows_fp = fopen((out / o.save_name).c_str(), "wb");
+         if (!rows_fp) {
+-            fprintf(stderr, "error: cannot write %s\n", o.save_file.c_str());
+-            return 1;
++            fprintf(stderr, "error: cannot write %s\n", (out / o.save_name).c_str());
++            return 4;
+         }
+     }
+ 
+-    int64_t us_compute = 0, us_analyze = 0;
++    int64_t us_compute = 0, us_analyze = 0, us_ckpt = 0;
+     common_batch batch(ctx);
+ 
+-    // submits ids[first, first+n); output rows are given by out_from (rows >= out_from get logits, 0 = all, n = none)
+-    auto step = [&](int64_t first, int32_t n, int32_t out_from) -> bool {
++    // one llama_process call on ids[first, first+n); rows >= out_from get logits (n = none)
++    auto step = [&](int64_t first, int32_t n, int32_t out_from, bool ckpt) -> bool {
+         batch.clear();
+         for (int32_t i = 0; i < n; i++) {
+             batch.add(ids[first + i], (llama_pos) (first + i), 0, i >= out_from);
+@@ -352,9 +507,17 @@ int main(int argc, char ** argv) {
+             fprintf(stderr, "error: llama_process returned %d at position %" PRId64 "\n", ret, first);
+             return false;
+         }
+-        llama_synchronize(ctx);
++        const bool has_output = out_from < n;
++        if (has_output) {
++            llama_synchronize(ctx);
++        }
+         us_compute += now_us() - t0;
+-        batches.push_back(json::array({ first, n, n - out_from }));
++        const char * mask = out_from >= n ? "none" : out_from == 0 ? "all" : (out_from == n - 1 ? "last" : "partial");
++        batches.push_back({ { "first_pos", first }, { "n_tokens", n }, { "outputs", mask }, { "checkpoint_before", ckpt } });
++        if (out_from > 0 && out_from < n - 1) {
++            fprintf(stderr, "error: unsupported output mask\n");
++            return false;
++        }
+         for (int32_t i = out_from; i < n; i++) {
+             const float * row = llama_get_logits_ith(ctx, i);
+             if (row == nullptr) {
+@@ -365,8 +528,12 @@ int main(int argc, char ** argv) {
+             const int64_t pos = first + i;
+             recs.push_back(analyze(row, n_vocab, pos, ids[pos], pos + 1 < n_used ? ids[pos + 1] : -1));
+             if (rows_fp && save_pos.count(pos)) {
+-                rows_index.push_back({ { "pos", pos }, { "offset", (int64_t) ftell(rows_fp) }, { "n_floats", n_vocab } });
+-                fwrite(row, sizeof(float), n_vocab, rows_fp);
++                if (fwrite(row, sizeof(float), n_vocab, rows_fp) != (size_t) n_vocab) {
++                    fprintf(stderr, "error: write failed on the rows file\n");
++                    return false;
++                }
++                rows_index.push_back({ { "pos", pos }, { "offset", rows_off }, { "n_floats", n_vocab }, { "sha256", recs.back().sha } });
++                rows_off += (int64_t) n_vocab * (int64_t) sizeof(float);
+             }
+             us_analyze += now_us() - t1;
+         }
+@@ -376,31 +543,80 @@ int main(int argc, char ** argv) {
+     const int64_t t_run0 = now_us();
+     int64_t us_prefill = 0;
+     if (o.mode == "prefill-decode") {
++        // update_slots() for a cold request: one slot, do_checkpoint decided as the server does
+         const int64_t N = o.n_prefill;
+-        for (int64_t off = 0; off < N; off += n_batch) {
+-            const int32_t n = (int32_t) std::min<int64_t>(n_batch, N - off);
+-            const bool last = off + n == N;
+-            if (!step(off, n, last ? n - 1 : n)) {
++        const bool ckpt_enabled = params.n_ctx_checkpoints > 0 &&
++            (seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0);
++        std::vector<int64_t> ckpts;  // n_tokens of the checkpoints of the slot
++        int64_t n_done = 0;
++        while (n_done < N) {
++            bool do_ckpt = ckpt_enabled;
++            int32_t n_cur = 0;
++            while (n_done < N && n_cur < n_batch) {
++                n_done++;
++                n_cur++;
++                if (do_ckpt && spans.is_user_start((int32_t) n_done)) {
++                    const int64_t pos = n_done;
++                    if (pos == last_user_pos || ckpts.empty() || pos > ckpts.back() + params.checkpoint_min_step) {
++                        break;
++                    }
++                }
++                if (do_ckpt) {
++                    bool should_break = false;
++                    for (int offset : { 4 + n_ubatch, 4 }) {
++                        const int n_last = std::min(n_batch, offset);
++                        if (N == n_done + n_last) {
++                            should_break = true;
++                            break;
++                        }
++                    }
++                    if (should_break) {
++                        break;
++                    }
++                }
++            }
++            const int64_t n_start = n_done - n_cur;
++            const bool near_end = N < n_done + n_ubatch;
++            const bool is_user_start = spans.is_user_start((int32_t) n_start);
++            const bool is_last_user  = n_start == last_user_pos;
++            const bool last_batch = n_done == N;
++            if (!last_batch && !is_user_start && !near_end) {
++                do_ckpt = false;
++            }
++            if (do_ckpt && n_start == 0) {  // llama_memory_seq_pos_min() < 0: nothing in the cache yet
++                do_ckpt = false;
++            }
++            do_ckpt = do_ckpt && (ckpts.empty() || is_last_user || near_end || n_start > ckpts.back() + params.checkpoint_min_step);
++            if (do_ckpt) {
++                const int64_t t0 = now_us();
++                while ((int32_t) ckpts.size() >= params.n_ctx_checkpoints) {
++                    ckpts.erase(ckpts.begin());
++                }
++                ckpts.erase(std::remove(ckpts.begin(), ckpts.end(), n_start), ckpts.end());
++                common_prompt_checkpoint ck;
++                ck.update_tgt(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                ckpts.push_back(n_start);
++                checkpoints_made.push_back(n_start);
++                us_ckpt += now_us() - t0;
++            }
++            if (!step(n_start, n_cur, last_batch ? n_cur - 1 : n_cur, do_ckpt)) {
+                 return 3;
+             }
+         }
+         us_prefill = now_us() - t_run0;
+         for (int64_t p = N; p < n_fed; p++) {
+-            if (!step(p, 1, 0)) {
++            if (!step(p, 1, 0, false)) {
+                 return 3;
+             }
+         }
+     } else {
+         for (int64_t off = 0; off < n_fed; off += o.chunk) {
+-            if (!step(off, o.chunk, 0)) {
++            if (!step(off, o.chunk, 0, false)) {
+                 return 3;
+             }
+         }
+     }
+     const int64_t t_run1 = now_us();
+-    if (rows_fp) {
+-        fclose(rows_fp);
+-    }
+ 
+     std::set<int64_t> recorded;
+     for (const auto & r : recs) {
+@@ -413,98 +629,151 @@ int main(int argc, char ** argv) {
+         }
+     }
+ 
+-    // outputs
+-    fs::create_directories(o.out_dir);
+-    const fs::path out(o.out_dir);
+-    fs::remove(out / "header.json");
+-    {
+-        FILE * f = fopen((out / "positions.tsv").c_str(), "w");
+-        fprintf(f, "idx\tpos\ttoken\tnext\tsha256\tnll\ttop1\tmargin\tnonfinite\n");
+-        for (size_t i = 0; i < recs.size(); i++) {
+-            const auto & r = recs[i];
+-            fprintf(f, "%zu\t%" PRId64 "\t%d\t%d\t%s\t%.17g\t%d\t%.17g\t%d\n", i, r.pos, r.token, r.next, r.sha.c_str(), r.nll,
+-                    r.top1, r.margin, r.nonfinite ? 1 : 0);
++    try {
++        if (rows_fp) {
++            if (fflush(rows_fp) != 0 || fclose(rows_fp) != 0) {
++                throw std::runtime_error("write failed on the rows file");
++            }
++            rows_fp = nullptr;
++            json idx = { { "format", FORMAT_VERSION }, { "n_vocab", n_vocab }, { "dtype", "f32" }, { "rows", rows_index } };
++            write_file(out / (o.save_name + ".idx.json"), idx.dump(1) + "\n");
+         }
+-        fclose(f);
+-    }
+-    if (!save_pos.empty()) {
+-        json idx = { { "format", 1 }, { "n_vocab", n_vocab }, { "dtype", "f32" }, { "file", fs::absolute(o.save_file).string() }, { "rows", rows_index } };
+-        std::ofstream(o.save_file + ".idx.json") << idx.dump(1) << "\n";
+-    }
+-
+-    // header
+-    json build = { { "git", QWEN4_DUMP_GIT }, { "system_info", llama_print_system_info() } };
+-    {
+-        const fs::path exe = exe_path();
+-        build["exe"]        = exe.string();
+-        build["exe_sha256"] = sha256_file(exe);
+-        json libs = json::object();
+-        std::set<fs::path> seen;
+-        for (const auto & e : fs::directory_iterator(exe.parent_path())) {
+-            if (e.path().extension() == ".dylib" || e.path().extension() == ".so") {
+-                const fs::path real = fs::canonical(e.path());
+-                if (seen.insert(real).second) {
+-                    libs[real.filename().string()] = sha256_file(real);
++
++        {
++            std::string tsv = "idx\tpos\ttoken\tnext\tsha256\tnll\ttop1\tmargin\tnonfinite\n";
++            char line[512];
++            for (size_t i = 0; i < recs.size(); i++) {
++                const auto & r = recs[i];
++                snprintf(line, sizeof(line), "%zu\t%" PRId64 "\t%d\t%d\t%s\t%.17g\t%d\t%.17g\t%d\n", i, r.pos, r.token, r.next,
++                         r.sha.c_str(), r.nll, r.top1, r.margin, r.nonfinite ? 1 : 0);
++                tsv += line;
++            }
++            write_file(out / "positions.tsv", tsv);
++        }
++
++        json build = { { "git", QWEN4_DUMP_GIT }, { "system_info", llama_print_system_info() } };
++        {
++            const fs::path exe = exe_path();
++            build["exe"]        = exe.string();
++            build["exe_sha256"] = sha256_file(exe);
++            json libs = json::object();
++            std::set<fs::path> seen;
++            for (const auto & e : fs::directory_iterator(exe.parent_path())) {
++                if (e.path().extension() == ".dylib" || e.path().extension() == ".so") {
++                    const fs::path real = fs::canonical(e.path());
++                    if (seen.insert(real).second) {
++                        libs[real.filename().string()] = sha256_file(real);
++                    }
+                 }
+             }
++            build["libs_sha256"] = libs;
+         }
+-        build["libs_sha256"] = libs;
+-    }
+ 
+-    std::vector<uint8_t> ids_bytes((size_t) n_used * 4);
+-    std::memcpy(ids_bytes.data(), ids.data(), ids_bytes.size());
+-    json fixture = {
+-        { "mode", o.mode },
+-        { "ids_file", o.ids_file }, { "ids_key", o.ids_key },
+-        { "n_ids_used", n_used }, { "n_fed", n_fed },
+-        { "ids_sha256", hash_sha256_hex(ids_bytes.data(), ids_bytes.size()) },
+-    };
+-    if (o.mode == "prefill-decode") {
+-        fixture["n_prefill"] = o.n_prefill;
+-        fixture["n_decode"]  = o.n_decode;
+-    } else {
+-        fixture["chunk"] = o.chunk;
++        std::vector<uint8_t> ids_bytes((size_t) n_used * 4);
++        std::memcpy(ids_bytes.data(), ids.data(), ids_bytes.size());
++        json fixture = {
++            { "mode", o.mode },
++            { "ids_file", o.ids_file }, { "ids_key", o.ids_key },
++            { "n_ids_used", n_used }, { "n_fed", n_fed },
++            { "ids_sha256", hash_sha256_hex(ids_bytes.data(), ids_bytes.size()) },
++        };
++        if (o.mode == "prefill-decode") {
++            fixture["n_prefill"] = o.n_prefill;
++            fixture["n_decode"]  = o.n_decode;
++        } else {
++            fixture["chunk"] = o.chunk;
++        }
++        json positions = json::array();
++        for (const auto & r : recs) {
++            positions.push_back(r.pos);
++        }
++        json effective_ctx = json::object();
++        for (const auto & kv : g_log.ctx_params) {
++            effective_ctx[kv.first] = kv.second;
++        }
++        json shards = json::array();
++        for (const auto & s : model_shards(params.model.path)) {
++            shards.push_back(file_stat(s));
++        }
++        json spans_json = json::array();
++        for (const auto & s : spans.spans) {
++            spans_json.push_back({ common_chat_role_to_string(s.role), (int64_t) s.pos, (int64_t) s.len });
++        }
++        json header = {
++            { "tool", "llama-qwen4-dump" }, { "format", FORMAT_VERSION },
++            { "fixture", fixture },
++            { "context", {
++                { "n_ctx", llama_n_ctx(ctx) }, { "n_batch", n_batch }, { "n_ubatch", n_ubatch },
++                { "n_seq_max", llama_n_seq_max(ctx) }, { "n_rs_seq", llama_n_rs_seq(ctx) },
++                { "kv_unified", params.kv_unified }, { "swa_full", params.swa_full },
++                { "flash_attn_type_requested", (int) params.flash_attn_type },
++                { "n_gpu_layers", params.n_gpu_layers }, { "split_mode", (int) params.split_mode }, { "main_gpu", params.main_gpu },
++                { "type_k", (int) params.cache_type_k }, { "type_v", (int) params.cache_type_v },
++                { "no_kv_offload", params.no_kv_offload }, { "no_op_offload", params.no_op_offload },
++                { "load_mode", (int) params.load_mode }, { "lazy_mode", (int) params.lazy_mode },
++                { "n_tensor_buft_overrides", (int) params.tensor_buft_overrides.size() },
++                { "rope_scaling_type", (int) params.rope_scaling_type }, { "rope_freq_base", params.rope_freq_base },
++                { "rope_freq_scale", params.rope_freq_scale }, { "yarn_ext_factor", params.yarn_ext_factor },
++                { "yarn_attn_factor", params.yarn_attn_factor }, { "yarn_beta_fast", params.yarn_beta_fast },
++                { "yarn_beta_slow", params.yarn_beta_slow }, { "yarn_orig_ctx", params.yarn_orig_ctx },
++                { "n_threads", params.cpuparams.n_threads }, { "n_threads_batch", params.cpuparams_batch.n_threads },
++                { "speculative_types", (int) params.speculative.types.size() },
++                { "n_lora_adapters", (int) params.lora_adapters.size() },
++                { "warmup", params.warmup }, { "cb_eval", false },
++                { "effective", { { "llama_context", effective_ctx }, { "resolved", g_log.resolved } } },
++            } },
++            { "server_parity", {
++                { "request", o.mode == "prefill-decode" ? (o.chat_spans ? "cold single-slot chat completion" : "cold single-slot raw completion") : "synthetic all-row chunks (not server-shaped)" },
++                { "chat_spans", o.chat_spans },
++                { "seq_rm_type", (int) seq_rm_type }, { "n_swa", n_swa },
++                { "n_ctx_checkpoints", params.n_ctx_checkpoints }, { "checkpoint_min_step", params.checkpoint_min_step },
++                { "message_spans", spans_json }, { "checkpoints_created_at", checkpoints_made },
++                { "synchronize", "after calls that request output" },
++            } },
++            { "model", {
++                { "path", params.model.path }, { "shards", shards },
++                { "tensor_bytes", (int64_t) llama_model_size(model) }, { "n_params", (int64_t) llama_model_n_params(model) },
++                { "n_vocab", n_vocab }, { "n_layer", llama_model_n_layer(model) },
++            } },
++            { "batches", batches },
++            { "output_positions", positions },
++            { "n_rows", recs.size() },
++            { "rows_file", save_pos.empty() ? json(nullptr) : json(o.save_name) },
++            { "build", build },
++            { "argv", [&] { json a = json::array(); for (int i = 0; i < argc; i++) a.push_back(argv[i]); return a; }() },
++        };
++        write_file(out / "header.json", header.dump(1) + "\n");
++
++        json timing = {
++            { "load_s", (t_loaded - t_start) / 1e6 },
++            { "run_wall_s", (t_run1 - t_run0) / 1e6 },
++            { "compute_s", us_compute / 1e6 },
++            { "analyze_s", us_analyze / 1e6 },
++            { "checkpoint_s", us_ckpt / 1e6 },
++            { "prefill_wall_s", us_prefill / 1e6 },
++            { "rows", recs.size() },
++        };
++        write_file(out / "timing.json", timing.dump(1) + "\n");
++
++        // the completion marker: written last, lists every artifact with its SHA-256
++        json artifacts = json::object();
++        std::vector<std::string> names = { "header.json", "positions.tsv", "timing.json" };
++        if (!save_pos.empty()) {
++            names.push_back(o.save_name);
++            names.push_back(o.save_name + ".idx.json");
++        }
++        for (const auto & n : names) {
++            int64_t nb = 0;
++            const std::string h = sha256_file(out / n, &nb);
++            artifacts[n] = { { "sha256", h }, { "bytes", nb } };
++        }
++        json done = { { "complete", true }, { "tool", "llama-qwen4-dump" }, { "format", FORMAT_VERSION }, { "artifacts", artifacts } };
++        write_file(out / "complete.json.tmp", done.dump(1) + "\n");
++        fs::rename(out / "complete.json.tmp", out / "complete.json");
++    } catch (const std::exception & e) {
++        fprintf(stderr, "error: %s\n", e.what());
++        return 4;
+     }
+-    json positions = json::array();
+-    for (const auto & r : recs) {
+-        positions.push_back(r.pos);
+-    }
+-    json header = {
+-        { "tool", "llama-qwen4-dump" }, { "format", 1 },
+-        { "fixture", fixture },
+-        { "context", {
+-            { "n_ctx", llama_n_ctx(ctx) }, { "n_batch", n_batch }, { "n_ubatch", n_ubatch },
+-            { "n_seq_max", llama_n_seq_max(ctx) }, { "n_rs_seq", llama_n_rs_seq(ctx) },
+-            { "kv_unified", params.kv_unified }, { "swa_full", params.swa_full },
+-            { "flash_attn_type_requested", (int) params.flash_attn_type },
+-            { "n_gpu_layers", params.n_gpu_layers },
+-            { "type_k", (int) params.cache_type_k }, { "type_v", (int) params.cache_type_v },
+-            { "no_kv_offload", params.no_kv_offload }, { "no_op_offload", params.no_op_offload },
+-            { "warmup", params.warmup }, { "cb_eval", false },
+-        } },
+-        { "model", {
+-            { "path", params.model.path }, { "file_size", (int64_t) fs::file_size(params.model.path) },
+-            { "tensor_bytes", (int64_t) llama_model_size(model) }, { "n_params", (int64_t) llama_model_n_params(model) },
+-            { "n_vocab", n_vocab }, { "n_layer", llama_model_n_layer(model) },
+-        } },
+-        { "batches", batches },
+-        { "output_positions", positions },
+-        { "n_rows", recs.size() },
+-        { "rows_file", save_pos.empty() ? json(nullptr) : json(fs::absolute(o.save_file).string()) },
+-        { "build", build },
+-        { "argv", [&] { json a = json::array(); for (int i = 0; i < argc; i++) a.push_back(argv[i]); return a; }() },
+-    };
+-    std::ofstream(out / "header.json") << header.dump(1) << "\n";
+-
+-    json timing = {
+-        { "load_s", (t_loaded - t_start) / 1e6 },
+-        { "run_wall_s", (t_run1 - t_run0) / 1e6 },
+-        { "compute_s", us_compute / 1e6 },
+-        { "analyze_s", us_analyze / 1e6 },
+-        { "prefill_wall_s", us_prefill / 1e6 },
+-        { "rows", recs.size() },
+-    };
+-    std::ofstream(out / "timing.json") << timing.dump(1) << "\n";
+ 
+     fprintf(stderr, "qwen4-dump: %zu rows, load %.1f s, compute %.2f s, analyze %.2f s -> %s\n", recs.size(),
+             (t_loaded - t_start) / 1e6, us_compute / 1e6, us_analyze / 1e6, o.out_dir.c_str());
+-- 
+2.54.0 (Apple Git-157)
+

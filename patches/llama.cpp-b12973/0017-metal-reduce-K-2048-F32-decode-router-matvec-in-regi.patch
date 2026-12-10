@@ -1,0 +1,86 @@
+From c17626c717ee1ab4b80811dcc318cf90f1994d29 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:13:22 -0800
+Subject: [PATCH 17/18] metal: reduce K=2048 F32 decode router matvec in registers on one SIMD group
+
+The 256-row router projection launches four SIMD groups per pair of output rows, then exchanges partials through shared memory across two barriers. For small F32 single-vector projections with K=2048 each partition contributes exactly one block/lane. Run the same four partitions on a single SIMD group per row and hand their lane-zero partials to the original final SIMD reduction in registers.
+
+Measured (M3 Max, 5 pairs vs base 0067c17527fa, exact lane): decode-short +0.96% (SE 0.30), decode-10k +0.51% (SE 0.44), prefill-10k +0.01% (SE 0.07), decode-mtp +0.23% (SE 0.12). [noisy: decode-10k]
+
+Candidate: astra-033-f32-router-row-partials
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  9 ++++++
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 35 +++++++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index dd08f3acb..bd9ff10d6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1120,6 +1120,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                     nr1 = 1;
+                     smem = 32*sizeof(float)*nr0;
+                     suffix = ne00 % 4 == 0 ? "_4" : "";
++                    // At K=4*16*32 each of the stock four SIMD partitions has exactly one block per lane.
++                    // For a small single-vector projection, one SIMD group can evaluate all four for a row.
++                    if (tsrc0 == GGML_TYPE_F32 && tsrc1 == GGML_TYPE_F32 && ne00 == 4*16*32 &&
++                        ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 && ne01 >= 32 && ne01 <= 512) {
++                        nsg = 1;
++                        nr0 = 1;
++                        smem = 0;
++                        suffix = "_4_row_partials";
++                    }
+                 }
+             } break;
+         case GGML_TYPE_Q1_0:
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 864f124dc..1478bbc5e 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1312,6 +1312,41 @@ void kernel_mul_mv_t_t_4_impl(
+     helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
+ }
+ 
++// K=2048, one F32 activation vector. The four logical partitions of the stock `_4` kernel
++// are reduced in registers by one SIMD group. Do not combine their dot accumulations.
++[[host_name("kernel_mul_mv_f32_f32_4_row_partials")]]
++kernel void kernel_mul_mv_f32_f32_4_row_partials(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort lane[[thread_index_in_simdgroup]]) {
++    const uint row = tgpig.x;
++    const device float4 * w = (const device float4 *)(src0 + row*args.nb01);
++    const device float4 * y = (const device float4 *) src1;
++    float stage2 = 0.0f;
++    FOR_UNROLL (ushort part = 0; part < 4; ++part) {
++        // ib0=part*16 + lane/2; NB=32; each lane takes four float4 dots.
++        const uint off = ((part*16 + lane/2)*32 + (lane%2)*16)/4;
++        float sumq = 0.0f;
++        FOR_UNROLL (short i = 0; i < 4; ++i) {
++            sumq += dot(w[off+i], y[off+i]);
++        }
++        float sumf = 0.0f;
++        sumf += sumq;
++        const float partial = simd_sum(sumf);
++        const float first = simd_shuffle(partial, 0);
++        if (lane == part) {
++            stage2 = first;
++        }
++    }
++    const float total = simd_sum(stage2);
++    if (lane == 0) {
++        ((device float *) dst)[row] = total;
++    }
++}
++
+ template<typename T0, typename T1, typename args_t>
+ void kernel_mul_mv_t_t_4_disp(
+         args_t args,
+-- 
+2.54.0 (Apple Git-157)
+

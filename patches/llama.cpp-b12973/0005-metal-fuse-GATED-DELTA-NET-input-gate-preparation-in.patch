@@ -1,0 +1,441 @@
+From 1ad41f5f09653997419a2ace1e2984ed928dbc9c Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 01:31:50 -0800
+Subject: [PATCH 05/18] metal: fuse GATED_DELTA_NET input gate preparation into one dispatch
+
+Each of the 30 linear-attention layers encodes ADD(alpha view + ssm_dt), SOFTPLUS (a_softplus), SIGMOID (beta_sigmoid) and MUL (gate = a_softplus*ssm_a) as 4 tiny dispatches with a barrier after the ADD and one before the MUL, then GATED_DELTA_NET. In steady-state decode traces (4 decode graph computes, 120 GDN layers): 60 are ADD,UNARY,UNARY,MUL directly adjacent (4 nodes -> 1 dispatch, 3 dispatches and 2 barriers saved) and 60 have a CPY between the ADD and the unary pair (3 nodes -> 1 dispatch, 2 dispatches and 1 barrier saved). The softplus and sigmoid are in the same barrier group in either order; both orders are matched. One kernel runs one thread per float4 of a row and, after all values are computed, stores every original output (ADD result when present, softplus, gate, sigmoid). The sigmoid of beta stays scalar per element as in stock (its leading dimension is 1). Prefill benefits too: per-op trace shows beta_sigmoid [1,32,512] at 40 us because the stock unary launch is one thread per row; flat indexing removes that.
+
+Measured (M3 Max, 5 pairs vs base 9f09836fb531, exact lane): decode-short +0.34% (SE 0.17), decode-10k +0.17% (SE 0.38), prefill-10k +0.34% (SE 0.06), decode-mtp +0.08% (SE 0.25).
+
+Candidate: astra-010-gdn-input-gates
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  11 +
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |   8 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 269 ++++++++++++++++++++++
+ ggml/src/ggml-metal/kernels/unary.metal   |  60 +++++
+ 5 files changed, 349 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 91c3dc7ca..4929aa1fb 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2880,6 +2880,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_opt_step_sgd(ggm
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gate(ggml_metal_library_t lib) {
++    const char * name = "kernel_gdn_gate_f32";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_silu_back(ggml_metal_library_t lib, const ggml_tensor * op) {
+     assert(op->op == GGML_OP_SILU_BACK);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 81aab967a..97b0d769d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -130,6 +130,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gate          (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index bc5ec8ce9..f743ce8c8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -264,6 +264,14 @@ typedef struct {
+     float    bias;
+ } ggml_metal_kargs_scale_silu;
+ 
++typedef struct {
++    int32_t  n4;
++    int32_t  nrows;
++    int32_t  has_add;
++    uint64_t nb_a;
++    uint64_t nb_b;
++} ggml_metal_kargs_gdn_gate;
++
+ typedef struct {
+     int32_t  ne00;
+     int32_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 76d229103..08476bef8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -823,6 +823,263 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// helpers of the fused elementwise chains below. a chain is encoded as one dispatch only here: the fusion table, the graph
++// optimizer's grouping and the alloc deps stay as they are, and no node is fused where the table already fuses it.
++static bool ggml_metal_op_gdn_is_unary(const ggml_tensor * t, ggml_unary_op uop) {
++    return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == uop && !t->src[1];
++}
++
++// the allocated footprints of a and b share bytes. ggml allocation addresses, not MTLBuffer identity: a large shared
++// allocation can be mapped by overlapping Metal buffer windows
++static bool ggml_metal_op_gdn_overlap(const ggml_tensor * a, const ggml_tensor * b) {
++    const uintptr_t pa = (uintptr_t) a->data;
++    const uintptr_t pb = (uintptr_t) b->data;
++    return pa <= pb ? pb - pa < ggml_nbytes(a) : pa - pb < ggml_nbytes(b);
++}
++
++// a and b are the same elements of the same memory (a result computed in place)
++static bool ggml_metal_op_gdn_same_mem(const ggml_tensor * a, const ggml_tensor * b) {
++    return a->data == b->data && ggml_are_same_shape(a, b) && ggml_is_contiguous(a) && ggml_is_contiguous(b);
++}
++
++// a result of a fused chain may share memory with another one only element for element, else not at all
++static bool ggml_metal_op_gdn_mem_ok(const ggml_tensor * a, const ggml_tensor * b) {
++    return ggml_metal_op_gdn_same_mem(a, b) || !ggml_metal_op_gdn_overlap(a, b);
++}
++
++// float4 accesses at the start of every row
++static bool ggml_metal_op_gdn_f4_ok(const ggml_tensor * t, uint64_t row_stride) {
++    return t->type == GGML_TYPE_F32 && t->data && ggml_metal_get_buffer_id(t).offs % 16 == 0 && row_stride % 16 == 0;
++}
++
++// the n nodes from idx are encoded one by one by the stock path: each computes, and none starts a fusion of the table.
++static bool ggml_metal_op_gdn_chain_plain(ggml_metal_op_t ctx, int idx, int n) {
++    for (int j = 0; j < n; ++j) {
++        int nf = 1;
++        if ((ctx->node(idx + j)->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ctx->can_fuse(idx + j, GGML_METAL_FUSION_FULL, &nf)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++// the first node of the chain was checked for concurrency by the caller; the others read results of the chain, which are
++// not recorded yet, so only their other ranges can conflict with the nodes before the chain
++static void ggml_metal_op_gdn_chain_barrier(ggml_metal_op_t ctx, int idx, int n) {
++    for (int j = 1; j < n; ++j) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + j))) {
++            ggml_metal_op_concurrency_reset(ctx);
++            break;
++        }
++    }
++}
++
++// [ADD(alpha view, dt)] -> SOFTPLUS -> MUL(., a), with the SIGMOID of the beta view in the same barrier group: the decay and
++// update gates of the gated delta net. the ADD is part of the chain when it directly precedes the unary nodes. the other
++// order of the two unary nodes works as well
++struct ggml_metal_gdn_gate {
++    int n;
++
++    ggml_metal_kargs_gdn_gate args;
++
++    const ggml_tensor * src_a; // alpha view, or the input of the softplus
++    const ggml_tensor * dt;
++    const ggml_tensor * ab;
++    const ggml_tensor * sp;
++    const ggml_tensor * beta;
++    const ggml_tensor * a;
++    const ggml_tensor * ga;
++    const ggml_tensor * sg;
++};
++
++static bool ggml_metal_op_match_gdn_gate(ggml_metal_op_t ctx, int idx, ggml_metal_gdn_gate & c) {
++    if (!ctx->use_fusion()) {
++        return false;
++    }
++
++    const ggml_tensor * first = ctx->node(idx);
++
++    const bool has_add = first->op == GGML_OP_ADD;
++
++    if (!has_add && first->op != GGML_OP_UNARY) {
++        return false;
++    }
++
++    const int n = has_add ? 4 : 3;
++
++    if (idx + n > ctx->n_nodes()) {
++        return false;
++    }
++
++    const ggml_tensor * ab = has_add ? first : nullptr;
++    const ggml_tensor * u0 = ctx->node(idx + n - 3);
++    const ggml_tensor * u1 = ctx->node(idx + n - 2);
++    const ggml_tensor * ga = ctx->node(idx + n - 1);
++
++    const ggml_tensor * sp = ggml_metal_op_gdn_is_unary(u0, GGML_UNARY_OP_SOFTPLUS) ? u0 : u1;
++    const ggml_tensor * sg = sp == u0 ? u1 : u0;
++
++    if (!ggml_metal_op_gdn_is_unary(sp, GGML_UNARY_OP_SOFTPLUS) || !ggml_metal_op_gdn_is_unary(sg, GGML_UNARY_OP_SIGMOID)) {
++        return false;
++    }
++
++    if (ga->op != GGML_OP_MUL || ga->src[0] != sp || !ga->src[1]) {
++        return false;
++    }
++
++    const ggml_tensor * x = sp->src[0];
++    if (has_add && (x != ab || ab->op != GGML_OP_ADD)) {
++        return false;
++    }
++    if (x == sg || x == ga) {
++        return false;
++    }
++
++    const ggml_tensor * src_a = has_add ? ab->src[0] : x;
++    const ggml_tensor * dt    = has_add ? ab->src[1] : nullptr;
++    const ggml_tensor * beta  = sg->src[0];
++    const ggml_tensor * a     = ga->src[1];
++
++    if (!src_a || (has_add && !dt) || !beta || beta == sp || beta == ga || a == sp || a == sg) {
++        return false;
++    }
++
++    // [nh, T, S] rows of the gates, nh a multiple of 4 (the stock kernels run float4 here)
++    const int64_t nh = sp->ne[0];
++    const int64_t nr = sp->ne[1]*sp->ne[2];
++
++    if (nh <= 0 || nr <= 0 || nh % 4 != 0 || sp->ne[3] != 1 || nh/4*nr > INT32_MAX - 255) {
++        return false;
++    }
++
++    for (const ggml_tensor * t : { sp, ga, sg, x, src_a, beta, a }) {
++        if (t->type != GGML_TYPE_F32) {
++            return false;
++        }
++    }
++
++    if (!ggml_is_contiguous(sp) || !ggml_is_contiguous(ga) || !ggml_are_same_shape(sp, ga) ||
++        !ggml_is_contiguous(x) || !ggml_are_same_shape(x, sp)) {
++        return false;
++    }
++
++    if (a->ne[0] != nh || ggml_nelements(a) != nh || !ggml_is_contiguous(a)) {
++        return false;
++    }
++
++    // sg is [1, nh, T, S], beta a view of it with the rows of src_a
++    if (sg->ne[0] != 1 || sg->ne[1] != nh || sg->ne[2] != sp->ne[1] || sg->ne[3] != sp->ne[2] || !ggml_is_contiguous(sg) ||
++        !ggml_are_same_shape(beta, sg) || beta->nb[1] != sizeof(float) || beta->nb[3] != beta->nb[2]*beta->ne[2]) {
++        return false;
++    }
++
++    uint64_t nb_a = nh*sizeof(float);
++
++    if (has_add) {
++        if (!ggml_are_same_shape(src_a, sp) || src_a->nb[0] != sizeof(float) || src_a->nb[2] != src_a->nb[1]*src_a->ne[1] ||
++            ab->type != GGML_TYPE_F32 || !ggml_is_contiguous(ab) || !ggml_are_same_shape(ab, sp) ||
++            dt->type != GGML_TYPE_F32 || dt->ne[0] != nh || ggml_nelements(dt) != nh || !ggml_is_contiguous(dt)) {
++            return false;
++        }
++
++        nb_a = src_a->nb[1];
++    }
++
++    if (!ggml_metal_op_gdn_f4_ok(src_a, nb_a) || !ggml_metal_op_gdn_f4_ok(a, 16) || !ggml_metal_op_gdn_f4_ok(sp, 16) ||
++        !ggml_metal_op_gdn_f4_ok(ga, 16) || !ggml_metal_op_gdn_f4_ok(sg, 16) ||
++        (has_add && (!ggml_metal_op_gdn_f4_ok(dt, 16) || !ggml_metal_op_gdn_f4_ok(ab, 16))) || !beta->data) {
++        return false;
++    }
++
++    // the chain results may share memory with each other, and sp and ga with the softplus input, only element for element.
++    // the sigmoid result and every input read next to a result are disjoint from all results
++    if (!ggml_metal_op_gdn_mem_ok(sp, ga) || (has_add && (!ggml_metal_op_gdn_mem_ok(ab, sp) || !ggml_metal_op_gdn_mem_ok(ab, ga)))) {
++        return false;
++    }
++
++    if (!has_add && (!ggml_metal_op_gdn_mem_ok(x, sp) || !ggml_metal_op_gdn_mem_ok(x, ga))) {
++        return false;
++    }
++
++    for (const ggml_tensor * t : { src_a, dt, beta, a }) {
++        if (!t) {
++            continue;
++        }
++        if (t == x && !has_add) {
++            continue;
++        }
++        if (ggml_metal_op_gdn_overlap(t, sp) || ggml_metal_op_gdn_overlap(t, ga) || ggml_metal_op_gdn_overlap(t, sg) ||
++                (has_add && ggml_metal_op_gdn_overlap(t, ab))) {
++            return false;
++        }
++    }
++
++    for (const ggml_tensor * t : { sp, ga, ab, x }) {
++        if (t && ggml_metal_op_gdn_overlap(t, sg)) {
++            return false;
++        }
++    }
++
++    if (!ggml_metal_op_gdn_chain_plain(ctx, idx, n)) {
++        return false;
++    }
++
++    c.n    = n;
++    c.src_a = src_a;
++    c.dt   = dt;
++    c.ab   = ab;
++    c.sp   = sp;
++    c.beta = beta;
++    c.a    = a;
++    c.ga   = ga;
++    c.sg   = sg;
++
++    c.args = {
++        /*.n4      =*/ (int32_t) (nh/4),
++        /*.nrows   =*/ (int32_t) nr,
++        /*.has_add =*/ has_add ? 1 : 0,
++        /*.nb_a    =*/ nb_a,
++        /*.nb_b    =*/ beta->nb[2],
++    };
++
++    return true;
++}
++
++static int ggml_metal_op_gdn_gate(ggml_metal_op_t ctx, int idx) {
++    ggml_metal_gdn_gate c;
++
++    if (!ggml_metal_op_match_gdn_gate(ctx, idx, c)) {
++        return 0;
++    }
++
++    ggml_metal_op_gdn_chain_barrier(ctx, idx, c.n);
++
++    auto pipeline = ggml_metal_library_get_pipeline_gdn_gate(ctx->lib);
++
++    // the dt and ab buffers are not touched without the ADD
++    const ggml_tensor * dt = c.dt ? c.dt : c.src_a;
++    const ggml_tensor * ab = c.ab ? c.ab : c.sp;
++
++    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
++    ggml_metal_encoder_set_bytes   (ctx->enc, &c.args, sizeof(c.args), 0);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.src_a), 1);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(dt),      2);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(ab),      3);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.sp),    4);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.beta),  5);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.a),     6);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.ga),    7);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(c.sg),    8);
++
++    const int64_t nt  = (int64_t) c.args.n4*c.args.nrows;
++    const int     nth = (int) MIN((int64_t) MIN(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)), nt);
++
++    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (nt + nth - 1)/nth, 1, 1, nth, 1, 1);
++
++    return c.n;
++}
++
+ // SCALE immediately followed by the SILU of the leading columns of its result (the hyper-connection mixer: the
+ // 1/hc scale of the [low rank + hc, T] rows, then silu of the low-rank columns, read through a VIEW of the scale
+ // result). this is decided here only: the fusion table, the graph optimizer's grouping and the alloc deps stay as
+@@ -949,6 +1206,12 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+         }
+     }
+ 
++    if (op->op == GGML_OP_UNARY) {
++        if (const int n = ggml_metal_op_gdn_gate(ctx, idx)) {
++            return n;
++        }
++    }
++
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+@@ -4583,6 +4846,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+ }
+ 
+ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
++    if (ctx->node(idx)->op == GGML_OP_ADD) {
++        if (const int n = ggml_metal_op_gdn_gate(ctx, idx)) {
++            return n;
++        }
++    }
++
+     int n_fuse = 1;
+     const ggml_metal_fusion * fusion = nullptr;
+ 
+diff --git a/ggml/src/ggml-metal/kernels/unary.metal b/ggml/src/ggml-metal/kernels/unary.metal
+index 45707f532..fa9e5e37d 100644
+--- a/ggml/src/ggml-metal/kernels/unary.metal
++++ b/ggml/src/ggml-metal/kernels/unary.metal
+@@ -249,6 +249,66 @@ template [[host_name("kernel_unary_bf16_bf16")]]   kernel kernel_unary_t kernel_
+ template [[host_name("kernel_unary_bf16_bf16_4")]] kernel kernel_unary_t kernel_unary_impl<bfloat4, bfloat4, float4>;
+ #endif
+ 
++// v passed through a simd_shuffle of the own lane, so that the multiply that follows is not combined with the expression
++// that produced v. this is a precaution, not a guarantee about the compiler
++inline float4 ggml_metal_gdn_opaque(float4 v, ushort lane) {
++    return float4(simd_shuffle(v[0], lane), simd_shuffle(v[1], lane), simd_shuffle(v[2], lane), simd_shuffle(v[3], lane));
++}
++// the chain that prepares the gated delta net decay and update gates, one thread per float4 of a row:
++//   [ab = alpha + dt] -> sp = softplus(ab) -> ga = sp * a, and sg = sigmoid(beta)
++// each op is computed with the stock expression and vector width (kernel_bin_fuse_impl and kernel_unary_impl, float4
++// variants; the sigmoid of beta has a leading dimension of 1 and runs scalar there).
++// the stock chain stores every result and reloads it in the next kernel; ggml_metal_gdn_opaque is meant to keep that
++// boundary (whether it does is for the byte-exact gate to show).
++// every result of the chain is stored, in the order of the chain, after all of them are computed
++kernel void kernel_gdn_gate_f32(
++        constant ggml_metal_kargs_gdn_gate & args,
++        device const char * src_a,
++        device const char * dt,
++        device       char * ab,
++        device       char * sp,
++        device const char * src_b,
++        device const char * ssm_a,
++        device       char * ga,
++        device       char * sg,
++        uint   tpig[[thread_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]]) {
++    if (tpig >= (uint) (args.n4*args.nrows)) {
++        return;
++    }
++
++    const int row = tpig/args.n4;
++    const int i4  = tpig - row*args.n4;
++
++    const ulong off = (ulong) row*args.n4*sizeof(float4);
++
++    float4 x = ((device const float4 *) (src_a + row*args.nb_a))[i4];
++
++    if (args.has_add) {
++        x = x + ((device const float4 *) dt)[i4];
++    }
++
++    const float4 s = select(ggml_metal_log1p(precise::exp(x)), x, x > float4(20.0f));
++
++    const float4 g = ggml_metal_gdn_opaque(s, tiisg) * ((device const float4 *) ssm_a)[i4];
++
++    device const float * b = (device const float *) (src_b + row*args.nb_b) + 4*i4;
++
++    float4 y;
++    y[0] = 1 / (1 + exp(-b[0]));
++    y[1] = 1 / (1 + exp(-b[1]));
++    y[2] = 1 / (1 + exp(-b[2]));
++    y[3] = 1 / (1 + exp(-b[3]));
++
++    if (args.has_add) {
++        ((device float4 *) (ab + off))[i4] = x;
++    }
++
++    ((device float4 *) (sp + off))[i4] = s;
++    ((device float4 *) (ga + off))[i4] = g;
++    ((device float4 *) (sg + off))[i4] = y;
++}
++
+ kernel void kernel_silu_back_f32(
+         constant ggml_metal_kargs_silu_back & args,
+         device const float * dy,
+-- 
+2.54.0 (Apple Git-157)
+

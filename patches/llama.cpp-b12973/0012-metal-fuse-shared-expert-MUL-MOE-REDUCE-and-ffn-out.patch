@@ -1,0 +1,276 @@
+From 1978e74936cdfeb817bc73f30fb135bef1d91da4 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 04:14:59 -0800
+Subject: [PATCH 12/18] metal: fuse shared-expert MUL, MOE_REDUCE and ffn_out ADD into one dispatch
+
+On the head, layers 1..39 encode MUL ffn_shexp_gated, the 8-node MOE_REDUCE group and ADD ffn_out as three consecutive nodes (in steady-state decode traces, e.g. nodes 32,33-40,41 of layer 1). The MUL and the reduce share one concurrent group, the ADD needs a barrier after both, and DSV4_HC_POST needs another. A plain reduce+ADD fusion at the reduce position removes no barrier (the ADD reads the MUL result, so the group would need a barrier before it: B[MUL] B[reduce+ADD] B[HC_POST] vs B[MUL|reduce] B[ADD] B[HC_POST]), so the patch takes the MUL into the same kernel: B[fused] B[HC_POST]. Encode-only: ggml_metal_op_moe_shexp_tail (hooked at the top of ggml_metal_op_bin, like the gdn gate chain) matches MUL then the stock MOE_REDUCE table fusion then the ADD of the two results. The fusion table, optimizer grouping and alloc deps are unchanged (the reduce keeps fusing by itself where the tail does not match, e.g. at command-buffer chunk edges).
+
+Measured (M3 Max, 5 pairs vs base 85583b6f345f, exact lane): decode-short +0.92% (SE 0.37), decode-10k +1.26% (SE 0.55), prefill-10k -0.03% (SE 0.11), decode-mtp +1.63% (SE 0.37). [noisy: decode-10k]
+
+Candidate: astra-023-moe-shared-add
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  20 ++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |   6 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 129 ++++++++++++++++++++++
+ ggml/src/ggml-metal/kernels/argsort.metal |  44 ++++++++
+ 5 files changed, 200 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 94111b1f4..d53249b00 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1899,6 +1899,26 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce(ggml_
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce_shexp(ggml_metal_library_t lib, int32_t n_expert_used) {
++    char base[256];
++    char name[256];
++
++    snprintf(base, 256, "kernel_moe_reduce_shexp_f32");
++    snprintf(name, 256, "%s_n_expert_used=%d", base, n_expert_used);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++        ggml_metal_cv_set_int32(cv, n_expert_used, FC_MOE_REDUCE + 0);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_pad(
+         ggml_metal_library_t lib,
+         const struct ggml_tensor * op,
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 691f4fb9a..ac41e6d18 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -160,6 +160,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rad
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge       (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce_shexp  (ggml_metal_library_t lib, int32_t n_expert_used);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin               (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one           (ggml_metal_library_t lib, enum ggml_op op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index c8adb2d10..39a7023d2 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1357,6 +1357,12 @@ typedef struct {
+     int32_t ne02; // n_tokens
+ } ggml_metal_kargs_moe_reduce;
+ 
++typedef struct {
++    int32_t ne00; // n_embd
++    int32_t ne02; // n_tokens
++    int32_t zero; // always 0; keeps the compiler from folding the gated product into the final add
++} ggml_metal_kargs_moe_reduce_shexp;
++
+ typedef struct {
+     int32_t nrows;
+ } ggml_metal_kargs_fwht;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 2ba8d0015..9cf149e6f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5031,7 +5031,136 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// the tail of a MoE layer: MUL(shared expert, gate) directly followed by the MOE_REDUCE group and the ADD of the two results,
++// ffn_out = ffn_moe_out + ffn_shexp_gated. one dispatch computes and stores all three results; the stock path runs the MUL
++// beside the reduction, then the ADD after a barrier. decided here only: the fusion table (which keeps fusing the reduction by
++// itself), the graph optimizer's grouping and the alloc deps stay as they are, and nothing is fused where a table fusion or
++// the gdn gate chain starts at the ADD.
++static int ggml_metal_op_moe_shexp_tail(ggml_metal_op_t ctx, int idx) {
++    if (!ctx->use_fusion() || ctx->node(idx)->op != GGML_OP_MUL || idx + 2 >= ctx->n_nodes() || ctx->node(idx + 1)->op != GGML_OP_MUL) {
++        return 0;
++    }
++
++    int nr = 1;
++    if (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &nr)) {
++        return 0;
++    }
++
++    const ggml_metal_fusion * fusion = ctx->can_fuse(idx + 1, GGML_METAL_FUSION_FULL, &nr);
++    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MOE_REDUCE) {
++        return 0;
++    }
++
++    // MUL, the nr nodes of the reduction, ADD
++    const int i_add = idx + 1 + nr;
++    const int n     = nr + 2;
++    if (i_add >= ctx->n_nodes()) {
++        return 0;
++    }
++
++    for (int j = 0; j < n; ++j) {
++        if ((ctx->node(idx + j)->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++            return 0;
++        }
++    }
++
++    const ggml_tensor * gated = ctx->node(idx);
++    const ggml_tensor * rmul  = ctx->node(idx + 1);
++    const ggml_tensor * moe   = ctx->node(idx + nr);
++    const ggml_tensor * add   = ctx->node(i_add);
++
++    int na = 1;
++    ggml_metal_gdn_gate gdn;
++    if (add->op != GGML_OP_ADD || ctx->can_fuse(i_add, GGML_METAL_FUSION_FULL, &na) || ggml_metal_op_match_gdn_gate(ctx, i_add, gdn)) {
++        return 0;
++    }
++
++    if (!((add->src[0] == moe && add->src[1] == gated) || (add->src[0] == gated && add->src[1] == moe))) {
++        return 0;
++    }
++
++    const ggml_tensor * shexp   = gated->src[0];
++    const ggml_tensor * gate    = gated->src[1];
++    const ggml_tensor * experts = rmul->src[0];
++    const ggml_tensor * weights = rmul->src[1];
++
++    const ggml_tensor * ts[] = { gated, moe, add, shexp, gate, experts, weights };
++    for (const ggml_tensor * t : ts) {
++        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !t->data) {
++            return 0;
++        }
++    }
++
++    const int64_t n_embd   = experts->ne[0];
++    const int64_t n_tokens = experts->ne[2];
++
++    // the reduction group guarantees the shapes of experts, weights and moe
++    const ggml_tensor * rows[] = { gated, moe, add, shexp };
++    for (const ggml_tensor * t : rows) {
++        if (t->ne[0] != n_embd || t->ne[1] != n_tokens || t->ne[2] != 1 || t->ne[3] != 1) {
++            return 0;
++        }
++    }
++
++    if (gate->ne[0] != 1 || gate->ne[1] != n_tokens || gate->ne[2] != 1 || gate->ne[3] != 1 || n_tokens < 1) {
++        return 0;
++    }
++
++    // the results are written while the inputs are read by other threads: no overlap, except that a result may be the
++    // same elements as shexp (computed in place) and the final sum may be the same elements as either of its operands
++    const ggml_tensor * outs[] = { gated, moe, add };
++    for (const ggml_tensor * o : outs) {
++        if (ggml_metal_op_overlap(o, experts) || ggml_metal_op_overlap(o, weights) || ggml_metal_op_overlap(o, gate) ||
++            !ggml_metal_op_gdn_mem_ok(o, shexp)) {
++            return 0;
++        }
++    }
++
++    if (ggml_metal_op_overlap(gated, moe) || !ggml_metal_op_gdn_mem_ok(add, gated) || !ggml_metal_op_gdn_mem_ok(add, moe)) {
++        return 0;
++    }
++
++    ggml_metal_op_gdn_chain_barrier(ctx, idx, n);
++
++    ggml_metal_kargs_moe_reduce_shexp args = {
++        /*.ne00 =*/ (int32_t) n_embd,
++        /*.ne02 =*/ (int32_t) n_tokens,
++        /*.zero =*/ 0,
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_moe_reduce_shexp(ctx->lib, (int32_t) experts->ne[1]);
++
++    const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    const int n_col_tiles = (args.ne00 + nth - 1) / nth;
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(experts), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(shexp),   3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gate),    4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gated),   5);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(moe),     6);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add),     7);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) args.ne02, (uint32_t) n_col_tiles, 1, nth, 1, 1);
++
++    ctx->count_fusions(fusion);
++
++    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
++        GGML_LOG_DEBUG("%s: fuse: MUL + MOE_REDUCE + ADD\n", __func__);
++    }
++
++    return n;
++}
++
+ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
++    if (const int n = ggml_metal_op_moe_shexp_tail(ctx, idx)) {
++        return n;
++    }
++
+     if (ctx->node(idx)->op == GGML_OP_ADD) {
+         if (const int n = ggml_metal_op_gdn_gate(ctx, idx)) {
+             return n;
+diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
+index 6c6fcb534..d2c878d1d 100644
+--- a/ggml/src/ggml-metal/kernels/argsort.metal
++++ b/ggml/src/ggml-metal/kernels/argsort.metal
+@@ -592,3 +592,47 @@ kernel void kernel_moe_reduce_f32(
+     }
+     dst[token * args.ne00 + col] = sum;
+ }
++
++// the tail of a MoE layer in one pass: gated = shexp * gate (broadcast over columns), moe = sum(experts * weights), and
++// out = moe + gated. All three are stored, as the separate nodes store them. The reduction is the loop of
++// kernel_moe_reduce_f32. The host guarantees contiguous F32 and that every result is either disjoint from the inputs
++// or the same elements as shexp, and the results are stored in the order of the nodes (gated, moe, out).
++kernel void kernel_moe_reduce_shexp_f32(
++        constant   ggml_metal_kargs_moe_reduce_shexp & args,
++        device const float * experts,
++        device const float * weights,
++        device const float * shexp,
++        device const float * gate,
++        device       float * gated,
++        device       float * moe,
++        device       float * out,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int64_t token = tgpig.x;
++    const int64_t col   = (int64_t) tgpig.y * ntg.x + tpitg.x;
++    if (token >= args.ne02 || col >= args.ne00) {
++        return;
++    }
++
++    const int n_expert_used = FC_moe_reduce_n_expert_used;
++
++    const int64_t row  = token * args.ne00 + col;
++    const int64_t base = token * (int64_t) n_expert_used * args.ne00 + col;
++
++    const float x = shexp[row];
++    const float g = gate[token];
++
++    float sum = 0.0f;
++    FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
++        sum += experts[base + e * args.ne00] * weights[token * n_expert_used + e];
++    }
++
++    const float p = x * g;
++
++    gated[row] = p;
++    moe  [row] = sum;
++
++    // the stock ADD adds the stored product; an fma of x, g and sum would round differently
++    out[row] = sum + as_type<float>(as_type<uint>(p) | (uint) args.zero);
++}
+-- 
+2.54.0 (Apple Git-157)
+
