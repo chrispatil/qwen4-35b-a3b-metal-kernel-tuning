@@ -2,6 +2,19 @@
 
 Versions follow the scheme in the [README](README.md#versions-and-updates): this patch set's own Semantic Version, with the pinned upstream `llama.cpp` base in the build metadata (`+llama.cpp-b12973`; the patched server's `--version` normally reports `b12991` on a full-history clone because `llama.cpp` counts git commits, not upstream releases).
 
+## v1.0.1+llama.cpp-b12973 (2026-12-11)
+
+**Documentation update only: adds a second 10-pair stock-versus-head cumulative run (`2026-12-11`) on the same 18-patch head `7521efd5e`.** All 18 kernel patches in `patches/llama.cpp-b12973/` (tree `aeafc55cbeeab806fb2be4e77291d418439c08d0`) and the 3 optional diagnostic tool patches in `tools/qwen4-dump/` are unchanged from `v1.0.0+llama.cpp-b12973`.
+
+Changed:
+
+- **Added second 10-pair cumulative run on all 18 patches (`20261211T081004Z`, `quiet: clear`, 0 monitor events; two earlier attempts were aborted by other processes and not counted)** side by side with the noisy `2026-12-10` run and the clean 17-patch `2026-12-08` milestone in `README.md`, `docs/results.md` (now 8 cumulative milestones total), and `patches/llama.cpp-b12973/README.md`:
+  - `decode-short`: **+17.42 ± 0.64 %** mean *(noisy, base CV 1.07 %; post-hoc median +17.40 %, 58.93 → 69.33 tok/s)* vs `2026-12-10` +15.93 ± 0.62 % *(noisy)*.
+  - `decode-10k`: **+15.73 ± 1.42 %** mean *(noisy, base CV 1.74 %, one 72.05 tok/s tuned outlier; post-hoc median +14.35 %, 58.21 → 66.55 tok/s)* vs `2026-12-10` +16.02 ± 0.83 % *(noisy)*.
+  - `prefill-10k`: **+5.40 ± 0.13 %** *(clean, base CV 0.16 %, median 1,006.3 → 1,061.8 tok/s)* — consistent with `c17626c71`'s clean +5.50 ± 0.03 % (patch 18 is decode-only).
+  - `decode-mtp` (depth 1, 3 chat prompts): **+6.36 ± 0.21 %** *(clean, base CV 0.86 %, mean 74.39 → 79.11 tok/s, median 74.30 → 79.10)* vs `2026-12-10` +8.08 ± 0.68 % *(noisy, mean 72.95 → 78.82)*. Updated headline to report the observed **+6.4 % to +8.1 %** range across both 18-patch runs (not a confidence interval; stock MTP mean measured 74.39 tok/s on 12-11 vs 73.47 on 12-08 and 72.95 on 12-10, while tuned means were 78.8–79.1 tok/s across 17 patches `c17626c71` on 12-08 [79.02] and 18 patches `7521efd5e` on 12-10/12-11 [78.82 / 79.11]).
+- **Added explicit separate-runs context for combined tuned + MTP depth 1:** noted that tuned means with MTP depth 1 reached 78.8–79.1 tok/s across those three cumulative runs (`-c 16384`: 79.02 with 17 patches on 12-08; 78.82 and 79.11 with 18 patches on 12-10 and 12-11) against 59.0 tok/s for stock without MTP on the same prompts in our separate 2026-12-04 baseline (`-c 12288`)—about +34 %, most of which is turning on stock MTP—clearly labelled as two separate runs, not one paired measurement.
+
 ## v1.0.0+llama.cpp-b12973 (2026-12-10)
 
 **Initial release: 18 exact-lane Metal kernel patches for Qwen4-35B-A3B on `llama.cpp` commit `59b716523` (build `b12973`).** Across our finite gate fixtures on an M3 Max (64 GB), `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_XL`, single stream (`-np 1`), the checked logit rows and specified MTP artifacts matched stock `llama.cpp` at the same shapes.

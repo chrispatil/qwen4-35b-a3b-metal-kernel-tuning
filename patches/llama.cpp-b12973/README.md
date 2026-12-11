@@ -44,7 +44,18 @@ The script resolves both paths relative to your current directory, clones upstre
 
 ## Cumulative speed vs stock `59b716523`
 
-**All 18 patches (`7521efd5e9ae`, measured 2026-12-10; WHOLE-RUN NOISE FLAG):** M3 Max (64 GB), AC 140 W, `UD-Q4_K_XL`, `-c 16384 -np 1`, 10 alternating pairs + 1 warm-up pair against stock `59b716523` (`8b017e5d6`). **Noise flag:** all four cases exceed both noise thresholds (`SE` 0.62–1.66 %, `base CV` 1.84–5.20 % vs ≤ 0.65 % at 17 patches), and both arms varied across pairs; the quiet monitor logged 6 download-like network receive events (7.2–10.1 MB/s) during pair 1 (discarded/rerun), yet several counted stock arms still ran slow (e.g. stock prefill 869.05 tok/s in one pair). We report the pre-specified **mean paired gain ± SE** alongside the **post-hoc median per-pair gain**—chosen after seeing this noisy run as a descriptive robustness check that is less sensitive to slow stock outliers (no uncertainty interval computed; not a corrected "true" gain):
+Two 10-pair alternating runs on **all 18 patches (`7521efd5e9ae`)** plus our clean 17-patch milestone (`c17626c717ee`)—all on an M3 Max (64 GB), AC 140 W, `UD-Q4_K_XL`, `-c 16384 -np 1`, 10 counted pairs + 1 warm-up pair against stock `59b716523` (`8b017e5d6`). Together they give about **+15–17 %** single-stream decode (both 18-patch runs noisy on decode), **+5.40 ± 0.13 %** 10k prefill (clean 2026-12-11 run; consistent with `c17626c71`'s +5.50 %, since patch 18 is decode-only), and **+6.4 % to +8.1 %** MTP depth-1 chat decode (observed range across the two 18-patch runs, not a confidence interval: stock MTP mean shifted from 73.47 on 12-08 and 72.95 on 12-10 to 74.39 tok/s on 12-11, while tuned means were 78.8–79.1 tok/s across the 17-patch 12-08 run [79.02] and the 18-patch 12-10/12-11 runs [78.82 / 79.11]; compared across two separate runs against stock without MTP at 59.0 tok/s on 2026-12-04 at `-c 12288`, that is about +34 %, mostly from turning on stock MTP).
+
+**All 18 patches — run 2 (`2026-12-11`, `quiet: clear`, 0 monitor events; two earlier attempts aborted by other processes and not counted; prefill and MTP clean, both decode cases noisy with one 72.05 tok/s tuned outlier at 10k):**
+
+| Case | Stock mean / median (CV) | All 18 patches mean / median (CV) | Mean paired gain ± SE | Post-hoc median per-pair gain |
+|---|---:|---:|---:|---:|
+| Short decode (128 → +256 tok) | 59.11 / 58.93 (1.07 %) | 69.40 / 69.33 (1.14 %) | **+17.42 ± 0.64 %** *(noisy)* | +17.40 % |
+| 10k decode (10k → +128 tok) | 58.08 / 58.21 (1.74 %) | 67.19 / 66.55 (2.74 %) | **+15.73 ± 1.42 %** *(noisy)* | +14.35 % |
+| 10k prefill (10k prompt) | 1,006.8 / 1,006.3 (0.16 %) | 1,061.2 / 1,061.8 (0.39 %) | **+5.40 ± 0.13 %** *(clean)* | +5.41 % |
+| MTP decode (depth 1, 3 chat prompts × 384 tok) | 74.39 / 74.30 (0.86 %) | 79.11 / 79.10 (0.49 %) | **+6.36 ± 0.21 %** *(clean)* | +6.45 % |
+
+**All 18 patches — run 1 (`2026-12-10`; ALL 4 cases flagged noisy — base CV 1.84–5.20 %, 6 download-like 7.2–10.1 MB/s network events in pair 1 discarded/rerun, slow stock arms e.g. 869.05 tok/s prefill; post-hoc median shown beside pre-specified mean ± SE as a descriptive robustness check):**
 
 | Case | Stock mean / median (CV) | All 18 patches mean / median (CV) | Mean paired gain ± SE | Post-hoc median per-pair gain |
 |---|---:|---:|---:|---:|

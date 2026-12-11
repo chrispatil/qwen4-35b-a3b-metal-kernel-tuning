@@ -2,7 +2,7 @@
 
 This folder holds the **3-patch series** (`0001`–`0003`) that adds `tools/qwen4-dump/` (`llama-qwen4-dump`) to `llama.cpp` `59b716523` (`b12973`). You do **not** need these patches to use the 18 Metal kernel speed patches in `patches/llama.cpp-b12973/`.
 
-**Scope:** `llama-qwen4-dump` is a **diagnostic building block**—the C++ binary that our internal gate called to hash logit rows and MTP artifacts—**not** a self-contained reproducible gate. This `v1.0.0` release does **not** ship the Python automation harness, fixture manifests, frozen token-ID inputs, comparator script, or frozen stock reference hashes needed to re-run our 62-comparison gate suite end to end (shipping the automation harness is parked for a later release). You can still use `llama-qwen4-dump` directly on your own token-ID files to compare stock `59b716523` against a patched build at matched batch shapes.
+**Scope:** `llama-qwen4-dump` is a **diagnostic building block**—the C++ binary that our internal gate called to hash logit rows and MTP artifacts—**not** a self-contained reproducible gate. The `v1.0.x` releases (`v1.0.0`, `v1.0.1`) do **not** ship the Python automation harness, fixture manifests, frozen token-ID inputs, comparator script, or frozen stock reference hashes needed to re-run our 62-comparison gate suite end to end (shipping the automation harness is parked for a later release). You can still use `llama-qwen4-dump` directly on your own token-ID files to compare stock `59b716523` against a patched build at matched batch shapes.
 
 ## What `llama-qwen4-dump` does
 
