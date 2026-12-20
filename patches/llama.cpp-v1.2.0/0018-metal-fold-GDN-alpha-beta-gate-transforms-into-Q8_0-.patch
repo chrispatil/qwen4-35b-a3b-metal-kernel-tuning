@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 03:25:58 -0800
+Subject: [PATCH] metal: fold GDN alpha/beta gate transforms into Q8_0
+ beta_alpha matvec
+
+Compute the 010 alpha/beta gate transforms at the store of the ordinary Q8 one-vector beta_alpha projection, rather than evaluating those transforms in a separate dispatch. No graph repacking or allocator changes.
+
+Measured (M3 Max, 5 pairs vs base c17626c717ee, exact lane): decode-short +1.09% (SE 0.43), decode-10k +0.92% (SE 0.26), prefill-10k +0.12% (SE 0.04), decode-mtp +0.28% (SE 0.30). [noisy: decode-short]
+
+Candidate: astra-039-beta-alpha-gate-epilogue
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  7 +-
+ ggml/src/ggml-metal/ggml-metal-device.h   |  2 +-
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  4 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 89 ++++++++++++++++++++++-
+ ggml/src/ggml-metal/kernels/common.h      | 26 +++++++
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 64 ++++++++++++++++
+ ggml/src/ggml-metal/kernels/unary.metal   | 24 ------
+ 7 files changed, 188 insertions(+), 28 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 217a95f91..ebfefd4f4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1096,7 +1096,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
+     return res;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op, bool scale_silu) {
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op, bool scale_silu, bool gdn_gate) {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+ 
+@@ -1342,6 +1342,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+         suffix = "_scale_silu";
+     }
+ 
++    if (gdn_gate) {
++        GGML_ASSERT(tsrc0 == GGML_TYPE_Q8_0 && tsrc1 == GGML_TYPE_F32 && !split && !scale_silu);
++        suffix = "_gdn_gate";
++    }
++
+     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index eab0ac631..397cdb4a3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -143,7 +143,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ex
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nt, int rt, bool add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool scale_silu);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool scale_silu, bool gdn_gate);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_hc_pre     (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 36ffea912..d5c2bb048 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -273,6 +273,10 @@ typedef struct {
+     float   bias;
+ } ggml_metal_kargs_mv_scale_silu;
+ 
++typedef struct {
++    int32_t nh;
++} ggml_metal_kargs_mv_gdn_gate;
++
+ // the hyper-connection gate mat-vec (Q8_0, one token) followed by the gated DSV4_HC_PRE
+ typedef struct {
+     int32_t  ne00;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 6c4fda2cb..ba1651b00 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -3311,6 +3311,69 @@ static bool ggml_metal_op_can_fuse_mv_scale_silu(ggml_metal_op_t ctx, int idx) {
+            !ggml_metal_op_overlap(sc, w) && !ggml_metal_op_overlap(un, w);
+ }
+ 
++// a one-token dense Q8_0 MUL_MAT (the beta/alpha projection of a gated delta net layer) immediately followed by the gate chain of
++// ggml_metal_op_gdn_gate, which reads the beta rows and the alpha rows of its result through views: the mat-vec kernel
++// applies the chain to each row as it stores it, so the chain needs no dispatch or barrier of its own. every result of the chain
++// and the mat-vec output are still stored. only for a MUL_MAT that takes the generic mat-vec path, for K beyond the reach of
++// one SIMD group
++static bool ggml_metal_op_match_mv_gdn_gate(ggml_metal_op_t ctx, int idx, ggml_metal_gdn_gate & c) {
++    if (!ctx->use_fusion() || idx + 4 >= ctx->n_nodes()) {
++        return false;
++    }
++
++    const ggml_tensor * mm = ctx->node(idx);
++
++    if (mm->op != GGML_OP_MUL_MAT || ggml_get_src_scale(mm, 0)) {
++        return false;
++    }
++
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * x = mm->src[1];
++
++    if (w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || !w->data || !x->data || !mm->data) {
++        return false;
++    }
++
++    if (x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[0] <= 8*ggml_blck_size(GGML_TYPE_Q8_0) ||
++            w->ne[1] % N_R0_Q8_0 != 0 || !ggml_is_contiguous(mm)) {
++        return false;
++    }
++
++    int n = 1;
++    if (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n)) {
++        return false;
++    }
++
++    if (!ggml_metal_op_match_gdn_gate(ctx, idx + 1, c) || !c.ab || c.args.nrows != 1) {
++        return false;
++    }
++
++    // beta is the first half of the row, alpha the second
++    const int64_t nh = c.sp->ne[0];
++
++    if (mm->ne[0] != 2*nh || mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1) {
++        return false;
++    }
++
++    if (c.beta->view_src != mm || c.beta->view_offs != 0 || c.src_a->view_src != mm || c.src_a->view_offs != nh*sizeof(float) ||
++            c.beta->nb[1] != sizeof(float) || c.src_a->nb[0] != sizeof(float)) {
++        return false;
++    }
++
++    // The raw projection and all chain outputs are stored before other groups necessarily finish reading.
++    if (ggml_metal_op_overlap(mm, w) || ggml_metal_op_overlap(mm, x) ||
++        ggml_metal_op_overlap(mm, c.dt) || ggml_metal_op_overlap(mm, c.a)) {
++        return false;
++    }
++    for (const ggml_tensor * t : { c.ab, c.sp, c.ga, c.sg }) {
++        if (ggml_metal_op_overlap(t, w) || ggml_metal_op_overlap(t, x)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ // the one-token hyper-connection gate mat-vec (dense Q8_0, K within the reach of one SIMD group, rows that take the
+ // split path of the generic mat-vec) immediately followed by the gated DSV4_HC_PRE that consumes its output:
+ // ggml_metal_op_mul_mat_mv_hc_pre encodes both in one dispatch. only called for a MUL_MAT that takes the generic mat-vec path
+@@ -3434,7 +3497,10 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+ 
+     const bool fuse_scale_silu = ggml_metal_op_can_fuse_mv_scale_silu(ctx, idx);
+ 
+-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op, fuse_scale_silu);
++    ggml_metal_gdn_gate gdn;
++    const bool fuse_gdn_gate = !fuse_scale_silu && ggml_metal_op_match_mv_gdn_gate(ctx, idx, gdn);
++
++    auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op, fuse_scale_silu, fuse_gdn_gate);
+ 
+     const int nr0 = pipeline.nr0;
+     const int nr1 = pipeline.nr1;
+@@ -3472,12 +3538,31 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_op_concurrency_reset(ctx);
+     }
+ 
++    // the chain nodes are encoded in this dispatch: their outputs and the other inputs they read must not meet a pending dispatch
++    if (fuse_gdn_gate) {
++        ggml_metal_op_gdn_chain_barrier(ctx, idx, 1 + gdn.n);
++    }
++
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+ 
++    if (fuse_gdn_gate) {
++        ggml_metal_kargs_mv_gdn_gate args_ep = {
++            /*.nh =*/ (int32_t) gdn.sp->ne[0],
++        };
++
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(gdn.dt),  4);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(gdn.ab),  5);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(gdn.sp),  6);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(gdn.a),   7);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(gdn.ga),  8);
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(gdn.sg),  9);
++        ggml_metal_encoder_set_bytes (enc, &args_ep, sizeof(args_ep), 10);
++    }
++
+     if (fuse_scale_silu) {
+         ggml_metal_kargs_mv_scale_silu args_ep = {
+             /*.n_silu =*/ (int32_t) un->ne[0],
+@@ -3502,7 +3587,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
+     }
+ 
+-    return fuse_scale_silu ? 3 : 1;
++    return fuse_scale_silu ? 3 : fuse_gdn_gate ? 1 + gdn.n : 1;
+ }
+ 
+ // apply the weight scale of a MUL_MAT or MUL_MAT_ID built by ggml_mul_mat_ext / ggml_mul_mat_id_ext
+diff --git a/ggml/src/ggml-metal/kernels/common.h b/ggml/src/ggml-metal/kernels/common.h
+index 5a37b6f5c..f457c4b49 100644
+--- a/ggml/src/ggml-metal/kernels/common.h
++++ b/ggml/src/ggml-metal/kernels/common.h
+@@ -228,3 +228,29 @@ template <> struct value_type_2<half>   { typedef half2  type; };
+ #if defined(GGML_METAL_HAS_BF16)
+ template <> struct value_type_2<bfloat> { typedef bfloat2 type; };
+ #endif
++
++// shared by kernel_gdn_gate_f32 (unary.metal) and the mat-vec epilogue of the same chain (mul_mv.metal)
++template <typename T>
++inline T ggml_metal_log1p(T x) {
++    const T y = x / (T(2.0f) + x);
++    const T y2 = y * y;
++    T p = T(1.0f / 13.0f);
++    p = p * y2 + T(1.0f / 11.0f);
++    p = p * y2 + T(1.0f / 9.0f);
++    p = p * y2 + T(1.0f / 7.0f);
++    p = p * y2 + T(1.0f / 5.0f);
++    p = p * y2 + T(1.0f / 3.0f);
++    p = p * y2 + T(1.0f);
++    const T s = T(2.0f) * y * p;
++    const T l = precise::log(T(1.0f) + x);
++    const auto in_series = (x >= T(-0.5f)) & (x <= T(1.0f));
++    const auto tiny = fabs(x) < T(2.5e-38f);
++    const T r = select(l, s, in_series);
++    return select(r, x, tiny);
++}
++
++// v passed through a simd_shuffle of the own lane, so that the multiply that follows is not combined with the expression
++// that produced v. this is a precaution, not a guarantee about the compiler
++inline float4 ggml_metal_gdn_opaque(float4 v, ushort lane) {
++    return float4(simd_shuffle(v[0], lane), simd_shuffle(v[1], lane), simd_shuffle(v[2], lane), simd_shuffle(v[3], lane));
++}
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 72d820fc5..fe9e0081c 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -195,6 +195,39 @@ struct mv_store_scale_silu {
+     }
+ };
+ 
++// the row is part of the beta/alpha projection of the gated delta net. rows below nh are beta (sg = sigmoid), the others are
++// alpha: ab = alpha + dt, sp = softplus(ab), ga = sp*a. every result is stored, each with the expression and the float4
++// arithmetic of kernel_gdn_gate_f32 (the value rides in one lane of a float4, lanes are independent).
++struct mv_store_gdn_gate {
++    device const float * dt;
++    device       float * ab;
++    device       float * sp;
++    device const float * a;
++    device       float * ga;
++    device       float * sg;
++    int nh;
++
++    inline void operator()(device float * dst, int row, float tot) const {
++        dst[row] = tot;
++
++        if (row < nh) {
++            sg[row] = 1 / (1 + exp(-tot));
++        } else {
++            const int h = row - nh;
++
++            const float4 x = float4(tot) + float4(dt[h]);
++
++            const float4 s = select(ggml_metal_log1p(precise::exp(x)), x, x > float4(20.0f));
++
++            const float4 g = ggml_metal_gdn_opaque(s, 0) * float4(a[h]);
++
++            ab[h] = x[0];
++            sp[h] = s[0];
++            ga[h] = g[0];
++        }
++    }
++};
++
+ template<short NR0, typename store_t = mv_store_plain>
+ static inline void helper_mv_reduce_and_write(
+         device float * dst_f32,
+@@ -3995,3 +4028,34 @@ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
+ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
++
++// the dense Q8_0 mat-vec of the gated delta net beta/alpha projection (one token) followed by the gate chain of
++// mv_store_gdn_gate. only for rows that do not take the split path
++[[host_name("kernel_mul_mv_q8_0_f32_gdn_gate")]]
++kernel void kernel_mul_mv_q8_0_f32_gdn_gate(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * dt,
++        device       char * ab,
++        device       char * sp,
++        device const char * ssm_a,
++        device       char * ga,
++        device       char * sg,
++        constant ggml_metal_kargs_mv_gdn_gate & ep,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    mv_store_gdn_gate store;
++    store.dt = (device const float *) dt;
++    store.ab = (device       float *) ab;
++    store.sp = (device       float *) sp;
++    store.a  = (device const float *) ssm_a;
++    store.ga = (device       float *) ga;
++    store.sg = (device       float *) sg;
++    store.nh = ep.nh;
++
++    kernel_mul_mv_q8_0_f32_core<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &, mv_store_gdn_gate>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, store);
++}
+diff --git a/ggml/src/ggml-metal/kernels/unary.metal b/ggml/src/ggml-metal/kernels/unary.metal
+index fa9e5e37d..5733e4788 100644
+--- a/ggml/src/ggml-metal/kernels/unary.metal
++++ b/ggml/src/ggml-metal/kernels/unary.metal
+@@ -21,25 +21,6 @@ inline bfloat4 ggml_metal_unary_cast<bfloat4, float>(float x) {
+ }
+ #endif
+ 
+-template <typename T>
+-inline T ggml_metal_log1p(T x) {
+-    const T y = x / (T(2.0f) + x);
+-    const T y2 = y * y;
+-    T p = T(1.0f / 13.0f);
+-    p = p * y2 + T(1.0f / 11.0f);
+-    p = p * y2 + T(1.0f / 9.0f);
+-    p = p * y2 + T(1.0f / 7.0f);
+-    p = p * y2 + T(1.0f / 5.0f);
+-    p = p * y2 + T(1.0f / 3.0f);
+-    p = p * y2 + T(1.0f);
+-    const T s = T(2.0f) * y * p;
+-    const T l = precise::log(T(1.0f) + x);
+-    const auto in_series = (x >= T(-0.5f)) & (x <= T(1.0f));
+-    const auto tiny = fabs(x) < T(2.5e-38f);
+-    const T r = select(l, s, in_series);
+-    return select(r, x, tiny);
+-}
+-
+ // exp(x) - 1, accurate as x -> 0
+ template <typename T>
+ inline T ggml_metal_expm1(T x) {
+@@ -249,11 +230,6 @@ template [[host_name("kernel_unary_bf16_bf16")]]   kernel kernel_unary_t kernel_
+ template [[host_name("kernel_unary_bf16_bf16_4")]] kernel kernel_unary_t kernel_unary_impl<bfloat4, bfloat4, float4>;
+ #endif
+ 
+-// v passed through a simd_shuffle of the own lane, so that the multiply that follows is not combined with the expression
+-// that produced v. this is a precaution, not a guarantee about the compiler
+-inline float4 ggml_metal_gdn_opaque(float4 v, ushort lane) {
+-    return float4(simd_shuffle(v[0], lane), simd_shuffle(v[1], lane), simd_shuffle(v[2], lane), simd_shuffle(v[3], lane));
+-}
+ // the chain that prepares the gated delta net decay and update gates, one thread per float4 of a row:
+ //   [ab = alpha + dt] -> sp = softplus(ab) -> ga = sp * a, and sg = sigmoid(beta)
+ // each op is computed with the stock expression and vector width (kernel_bin_fuse_impl and kernel_unary_impl, float4
+-- 
+2.54.0 (Apple Git-157)
+

@@ -21,3 +21,9 @@
 - `commit`: resulting commit hash on the tuning branch when `status == kept`. Each kept candidate's ID matches the `Candidate:` trailer inside its patch in [`patches/llama.cpp-b12973/`](../patches/llama.cpp-b12973/README.md) (`0001`–`0018`) and the table in [docs/results.md](../docs/results.md#all-18-kept-patches-grouped-by-idea-family).
 
 **Reading rule:** gains are paired against each candidate's `base`, not against stock, so percentages across rows do not add up. Cumulative stock-versus-head gains are in [docs/results.md](../docs/results.md#cumulative-stock-versus-head-milestones).
+
+## Additional files in `v1.1`
+
+- [`scoreboard-iq4xs.tsv`](scoreboard-iq4xs.tsv): the second loop, on `UD-IQ4_XS` (6 candidate runs, `astra-iq4xs-001`…`006`: 3 kept, 3 reverted), same columns as `scoreboard.tsv`. `base` is the build the candidate was timed against (`7521efd5e9ae` is the 18-patch head on `b12973`); the model is `UD-IQ4_XS`, not `UD-Q4_K_XL`, and the `quiet` column also records the compiler of both arms. All six passed the exact-lane gate.
+- [`cumulative/`](cumulative/): the summaries and per-pair values of the stock-versus-head runs behind the `v1.1` numbers: `v1.2.0-20261218T095938Z` (21 patches vs stock `v1.2.0`, `UD-Q4_K_XL`, includes the time-to-first-token cases), `iq4xs-20261216T092555Z` (21 patches vs stock `b12973`, `UD-IQ4_XS`, 8 pairs) and `xl-merge-20261217T054512Z` (18 patches vs 18 + 3 IQ4_XS patches on `UD-Q4_K_XL`, `b12973`, 10 pairs). The `-pairs.tsv` files hold every counted pair at full precision; `ttft-*` values are 1 / time to first token in seconds. The summary tables in the README were recomputed from these public files and agree with the harness summaries to three decimals. The summary files are the harness's own output; their last lines may carry hand-written notes.
+- [`s3a/`](s3a/): the result files of the one-slot prompt-cache reproducer ([`tools/s3a-repro/`](../tools/s3a-repro/README.md)).

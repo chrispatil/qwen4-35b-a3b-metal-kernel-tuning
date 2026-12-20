@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 07:54:36 +0000
+Subject: [PATCH] metal: use four rows per SIMD group in the K=2048 IQ4_XS MoE
+ gate/up matvec
+
+The existing IQ4_XS matvec already supports four rows per SIMD group; stock uses two for the MoE gate and up projections. With four, every activation load serves four output rows instead of two. At K=2048 and 512 rows per expert, 64 threadgroups per expert now cover the rows that 128 covered before. The per-row arithmetic and its order are unchanged, and the weight bytes read are the same.
+
+Measured (M3 Max, 5 pairs vs base e31db2545145, exact lane, UD-IQ4_XS, llama.cpp b12973): decode-short -0.42% (SE 0.35), decode-10k +0.06% (SE 0.41), prefill-10k -0.06% (SE 0.05), decode-mtp +0.69% (SE 0.23). [noisy: decode-10k]
+
+Candidate: astra-iq4xs-004
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 6 ++++++
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 1 +
+ 2 files changed, 7 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index f8f09e578..fed7ae63f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1709,6 +1709,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+             }
+     };
+ 
++    // Four output rows reuse the same eight-block activation vector.
++    if (tsrc0 == GGML_TYPE_IQ4_XS && ne00 == 2048 && ne01 % (4*nsg) == 0) {
++        nr0 = 4;
++        suffix = "_r4";
++    }
++
+     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
+ 
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index bec708f28..d9a25614b 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -4065,6 +4065,7 @@ template [[host_name("kernel_mul_mv_id_iq3_s_f32")]]   kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_s_f32_disp<ggml_metal_kargs_mul_mv>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
++template [[host_name("kernel_mul_mv_id_iq4_xs_f32_r4")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <4>>>;
+ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+ 
+ // the dense Q8_0 mat-vec of the gated delta net beta/alpha projection (one token) followed by the gate chain of
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:35:59 -0800
+Subject: [PATCH] metal: process two state rows per SIMD group in multi-token
+ GATED_DELTA_NET
+
+In the head's kernel every simdgroup owns one state row (128 rows x H heads x n_seqs simdgroups, 4096 for H=32) and, for every token, re-loads gate g, beta b, q[4] and k[4] (twice, if not CSE'd) and recomputes exp(g), although all rows of a head use the same values. Prefill graphs (~500 tokens) run this loop serially per simdgroup, so that redundant per-token work and the load-to-use latency sit on the critical chain of 500 iterations. The patch makes the kernel a template<NSG, R>: a simdgroup owns R=2 consecutive rows (ls[R][NSG]), loads k, q, g (and exp(g) once, or ge[j] for KDA) and beta once per token and reuses them for both rows. R=1 is the existing kernel; the host picks R=2 only when the op has more than one token (v->ne[2] > 1: prefill, MTP verification), so single-token decode graphs dispatch the same pipeline and grid as before. Host: pipeline name gets '_r2', pipeline.nr0 carries R, the grid is ne20/(nsg*R) threadgroups of (32,nsg) threads (16 x H instead of 32 x H threadgroups for S_v=128). New instantiations kernel_gated_delta_net_f32_{1,2,4}_r2. Files: kernels/gated_delta_net.metal, ggml-metal-device.cpp, ggml-metal-ops.cpp. Replay (pending tokens), K>1 snapshots, KDA (G>1), fused cache write, keep: all handled with the same R loop.
+
+Measured (M3 Max, 5 pairs vs base a03e42f80787, exact lane): decode-short -2.25% (SE 0.86), decode-10k -0.32% (SE 0.61), prefill-10k +2.11% (SE 0.15), decode-mtp +1.48% (SE 0.69). [noisy: decode-short,decode-10k,decode-mtp]
+
+Candidate: astra-020-gdn-row-pair
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp     |   8 +-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp        |   3 +-
+ .../ggml-metal/kernels/gated_delta_net.metal  | 172 ++++++++++++------
+ 3 files changed, 128 insertions(+), 55 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index ebf912e4a..f9fe9fe91 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -783,11 +783,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+ 
+     const int nsg = op->src[2]->ne[0]/32;
+ 
++    // with more than one token, each simdgroup owns 2 consecutive rows and shares the per-token
++    // gate, beta, q and k loads between them; single-token (decode) graphs keep one row per simdgroup
++    const int nr = op->src[2]->ne[2] > 1 ? 2 : 1;
++
+     GGML_ASSERT(op->src[5]->type == GGML_TYPE_F32);
+     GGML_ASSERT(op->ne[0] == ne20 * ne21);
+     GGML_ASSERT(ne20 % 32 == 0);
++    GGML_ASSERT(ne20 % (nsg*nr) == 0);
+ 
+-    snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
++    snprintf(base, 256, "kernel_gated_delta_net_%s_%d%s", ggml_type_name(op->src[0]->type), nsg, nr == 2 ? "_r2" : "");
+     snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+@@ -805,6 +810,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+     }
+ 
+     res.nsg = nsg;
++    res.nr0 = nr;
+ 
+     return res;
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 1ebf40b41..ae885ff19 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2594,8 +2594,9 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep ? rep : op->src[0]), ida++); // n_rep
+ 
+     const int nsg = pipeline.nsg;
++    const int nr  = pipeline.nr0;
+ 
+-    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
++    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/(nsg*nr), op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+ 
+     return n_fuse;
+ }
+diff --git a/ggml/src/ggml-metal/kernels/gated_delta_net.metal b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+index 8e8e04963..b5eb0c16c 100644
+--- a/ggml/src/ggml-metal/kernels/gated_delta_net.metal
++++ b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+@@ -6,7 +6,11 @@ constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET +
+ constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 3)]];
+ 
+ #if 1
+-template<short NSG>
++// Each simdgroup owns R consecutive rows of the state (R = 1 reproduces the plain one-row kernel).
++// The per-token loads that do not depend on the row (gate, beta, q, k) are issued once and
++// reused for all R rows; every row keeps exactly the arithmetic and reduction order of the
++// one-row kernel.
++template<short NSG, short R>
+ kernel void kernel_gated_delta_net_impl(
+         constant ggml_metal_kargs_gated_delta_net & args,
+         device const char * q,
+@@ -33,7 +37,7 @@ kernel void kernel_gated_delta_net_impl(
+ 
+     const uint i23 = tgpig.z; // B (n_seqs)
+     const uint i21 = tgpig.y; // H (head)
+-    const uint i20 = tgpig.x*NSG + ty; // row within S_v
++    const uint i20 = (tgpig.x*NSG + ty)*R; // first of the R rows within S_v owned by this simdgroup
+ 
+     const uint i01 = i21 % args.ne01;
+     const uint i11 = i21 % args.ne11;
+@@ -45,18 +49,20 @@ kernel void kernel_gated_delta_net_impl(
+     const uint state_in_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
+     device const float * s_ptr = (device const float *) (s) + state_in_base;
+ 
+-    float ls[NSG];
++    float ls[R][NSG];
+ 
+-    FOR_UNROLL (short j = 0; j < NSG; j++) {
+-        const short is = tx*NSG + j;
+-        ls[j] = s_ptr[is];
++    FOR_UNROLL (short r = 0; r < R; r++) {
++        FOR_UNROLL (short j = 0; j < NSG; j++) {
++            const short is = tx*NSG + j;
++            ls[r][j] = s_ptr[r*S_v + is];
++        }
+     }
+ 
+     device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*S_v + i20;
+ 
+     device const float * q_ptr = (device const float *) (q + i23*args.nb03 + i01*args.nb01);
+     device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
+-    device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21);
++    device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21) + i20;
+ 
+     device const float * b_ptr = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
+     device const float * g_ptr = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21)*G;
+@@ -89,89 +95,141 @@ kernel void kernel_gated_delta_net_impl(
+             device const float * k_t = (device const float *) (pk_ptr  + t*args.nb62);
+             device const float * g_t = (device const float *) (pgb_ptr + t*args.nb82);
+ 
+-            const float v_t    = ((device const float *) (pv_ptr + t*args.nb72))[i20];
+             const float beta_t = *(device const float *) (pgb_ptr + (args.n_pend + t)*args.nb82);
+ 
++            float kv[NSG];
++
++            FOR_UNROLL (short j = 0; j < NSG; j++) {
++                kv[j] = k_t[tx*NSG + j];
++            }
++
+             // same update as below, without the attention output
+-            float s_k = 0.0f;
++            float s_k[R];
++
++            FOR_UNROLL (short r = 0; r < R; r++) {
++                s_k[r] = 0.0f;
++            }
+ 
+             if (G == 1) {
+                 const float g_exp = exp(g_t[0]);
+ 
+-                FOR_UNROLL (short j = 0; j < NSG; j++) {
+-                    const short is = tx*NSG + j;
+-                    ls[j] *= g_exp;
++                FOR_UNROLL (short r = 0; r < R; r++) {
++                    FOR_UNROLL (short j = 0; j < NSG; j++) {
++                        ls[r][j] *= g_exp;
+ 
+-                    s_k += ls[j]*k_t[is];
++                        s_k[r] += ls[r][j]*kv[j];
++                    }
+                 }
+             } else {
+                 // KDA
++                float ge[NSG];
++
+                 FOR_UNROLL (short j = 0; j < NSG; j++) {
+-                    const short is = tx*NSG + j;
+-                    ls[j] *= exp(g_t[is]);
++                    ge[j] = exp(g_t[tx*NSG + j]);
++                }
+ 
+-                    s_k += ls[j]*k_t[is];
++                FOR_UNROLL (short r = 0; r < R; r++) {
++                    FOR_UNROLL (short j = 0; j < NSG; j++) {
++                        ls[r][j] *= ge[j];
++
++                        s_k[r] += ls[r][j]*kv[j];
++                    }
+                 }
+             }
+ 
+-            s_k = simd_sum(s_k);
++            FOR_UNROLL (short r = 0; r < R; r++) {
++                s_k[r] = simd_sum(s_k[r]);
++            }
+ 
+-            const float d = (v_t - s_k)*beta_t;
++            FOR_UNROLL (short r = 0; r < R; r++) {
++                const float v_t = ((device const float *) (pv_ptr + t*args.nb72))[i20 + r];
+ 
+-            FOR_UNROLL (short j = 0; j < NSG; j++) {
+-                const short is = tx*NSG + j;
+-                ls[j] += k_t[is]*d;
++                const float d = (v_t - s_k[r])*beta_t;
++
++                FOR_UNROLL (short j = 0; j < NSG; j++) {
++                    ls[r][j] += kv[j]*d;
++                }
+             }
+         }
+ 
+         if (args.keep) {
+             device float * dst_state = (device float *)state_out + state_out_base;
+-            FOR_UNROLL (short j = 0; j < NSG; j++) {
+-                const short is = tx*NSG + j;
+-                dst_state[is] = ls[j];
++            FOR_UNROLL (short r = 0; r < R; r++) {
++                FOR_UNROLL (short j = 0; j < NSG; j++) {
++                    const short is = tx*NSG + j;
++                    dst_state[r*S_v + is] = ls[r][j];
++                }
+             }
+         }
+     }
+ 
+     for (short t = 0; t < args.ne22; t++) {
+-        float s_k = 0.0f;
++        float kv[NSG];
++        float qv[NSG];
++
++        FOR_UNROLL (short j = 0; j < NSG; j++) {
++            kv[j] = k_ptr[tx*NSG + j];
++        }
++
++        float s_k[R];
++
++        FOR_UNROLL (short r = 0; r < R; r++) {
++            s_k[r] = 0.0f;
++        }
+ 
+         if (G == 1) {
+             const float g_exp = exp(g_ptr[0]);
+ 
+-            FOR_UNROLL (short j = 0; j < NSG; j++) {
+-                const short is = tx*NSG + j;
+-                ls[j] *= g_exp;
++            FOR_UNROLL (short r = 0; r < R; r++) {
++                FOR_UNROLL (short j = 0; j < NSG; j++) {
++                    ls[r][j] *= g_exp;
+ 
+-                s_k += ls[j]*k_ptr[is];
++                    s_k[r] += ls[r][j]*kv[j];
++                }
+             }
+         } else {
+             // KDA
++            float ge[NSG];
++
+             FOR_UNROLL (short j = 0; j < NSG; j++) {
+-                const short is = tx*NSG + j;
+-                ls[j] *= exp(g_ptr[is]);
++                ge[j] = exp(g_ptr[tx*NSG + j]);
++            }
+ 
+-                s_k += ls[j]*k_ptr[is];
++            FOR_UNROLL (short r = 0; r < R; r++) {
++                FOR_UNROLL (short j = 0; j < NSG; j++) {
++                    ls[r][j] *= ge[j];
++
++                    s_k[r] += ls[r][j]*kv[j];
++                }
+             }
+         }
+ 
+-        s_k = simd_sum(s_k);
++        FOR_UNROLL (short r = 0; r < R; r++) {
++            s_k[r] = simd_sum(s_k[r]);
++        }
+ 
+-        const float d = (v_ptr[i20] - s_k)*b_ptr[0];
++        FOR_UNROLL (short j = 0; j < NSG; j++) {
++            qv[j] = q_ptr[tx*NSG + j];
++        }
+ 
+-        float y = 0.0f;
++        const float beta = b_ptr[0];
+ 
+-        FOR_UNROLL (short j = 0; j < NSG; j++) {
+-            const short is = tx*NSG + j;
+-            ls[j] += k_ptr[is]*d;
++        FOR_UNROLL (short r = 0; r < R; r++) {
++            const float d = (v_ptr[r] - s_k[r])*beta;
+ 
+-            y += ls[j]*q_ptr[is];
+-        }
++            float y = 0.0f;
+ 
+-        y = simd_sum(y);
++            FOR_UNROLL (short j = 0; j < NSG; j++) {
++                ls[r][j] += kv[j]*d;
+ 
+-        if (tx == 0) {
+-            dst_attn[t*args.ne21*S_v] = y*scale;
++                y += ls[r][j]*qv[j];
++            }
++
++            y = simd_sum(y);
++
++            if (tx == 0) {
++                dst_attn[t*args.ne21*S_v + r] = y*scale;
++            }
+         }
+ 
+         q_ptr += args.ns02;
+@@ -185,9 +243,11 @@ kernel void kernel_gated_delta_net_impl(
+             const int target_slot = (int)args.ne22 - 1 - (int)t;
+             if (target_slot >= 0 && target_slot < (int)K) {
+                 device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_out_base;
+-                FOR_UNROLL (short j = 0; j < NSG; j++) {
+-                    const short is = tx*NSG + j;
+-                    dst_state[is] = ls[j];
++                FOR_UNROLL (short r = 0; r < R; r++) {
++                    FOR_UNROLL (short j = 0; j < NSG; j++) {
++                        const short is = tx*NSG + j;
++                        dst_state[r*S_v + is] = ls[r][j];
++                    }
+                 }
+             }
+         }
+@@ -196,9 +256,11 @@ kernel void kernel_gated_delta_net_impl(
+     // replay with keep: the state output is the state after the replay
+     if (K == 1 && !(FC_gated_delta_net_rep && args.keep)) {
+         device float * dst_state = (device float *)state_out + state_out_base;
+-        FOR_UNROLL (short j = 0; j < NSG; j++) {
+-            const short is = tx*NSG + j;
+-            dst_state[is] = ls[j];
++        FOR_UNROLL (short r = 0; r < R; r++) {
++            FOR_UNROLL (short j = 0; j < NSG; j++) {
++                const short is = tx*NSG + j;
++                dst_state[r*S_v + is] = ls[r][j];
++            }
+         }
+     }
+ 
+@@ -207,11 +269,15 @@ kernel void kernel_gated_delta_net_impl(
+ #undef K
+ }
+ 
+-typedef decltype(kernel_gated_delta_net_impl<4>) kernel_gated_delta_net_t;
++typedef decltype(kernel_gated_delta_net_impl<4, 1>) kernel_gated_delta_net_t;
++
++template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<1, 1>;
++template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<2, 1>;
++template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<4, 1>;
+ 
+-template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<1>;
+-template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<2>;
+-template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<4>;
++template [[host_name("kernel_gated_delta_net_f32_1_r2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<1, 2>;
++template [[host_name("kernel_gated_delta_net_f32_2_r2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<2, 2>;
++template [[host_name("kernel_gated_delta_net_f32_4_r2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<4, 2>;
+ 
+ #else
+ // a simplified version of the above
+-- 
+2.54.0 (Apple Git-157)
+

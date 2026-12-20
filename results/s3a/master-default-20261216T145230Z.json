@@ -1,0 +1,46 @@
+{
+ "label": "master-default",
+ "n_predict": 8,
+ "requests": [
+  {
+   "request": "A",
+   "prompt_tokens": 21104,
+   "lcp_with_previous": 0,
+   "cache_n": 0,
+   "prompt_n": 21104,
+   "prompt_ms": 19852.354,
+   "n_generated": 8,
+   "ids_sha256": "495ebbc9a326fc63"
+  },
+  {
+   "request": "B",
+   "prompt_tokens": 19902,
+   "lcp_with_previous": 19301,
+   "cache_n": 0,
+   "prompt_n": 19902,
+   "prompt_ms": 19283.644,
+   "n_generated": 8,
+   "ids_sha256": "9e8d92a6d090174f"
+  },
+  {
+   "request": "A2",
+   "prompt_tokens": 21300,
+   "lcp_with_previous": 19301,
+   "cache_n": 0,
+   "prompt_n": 21300,
+   "prompt_ms": 21499.109,
+   "n_generated": 8,
+   "ids_sha256": "896582259cbdcdbf"
+  },
+  {
+   "request": "B2",
+   "prompt_tokens": 19956,
+   "lcp_with_previous": 19301,
+   "cache_n": 0,
+   "prompt_n": 19956,
+   "prompt_ms": 19148.335,
+   "n_generated": 8,
+   "ids_sha256": "999e6f4009b2cbf2"
+  }
+ ]
+}

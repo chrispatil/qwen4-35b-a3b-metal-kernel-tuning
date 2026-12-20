@@ -1,0 +1,46 @@
+{
+ "label": "master-sim0",
+ "n_predict": 8,
+ "requests": [
+  {
+   "request": "A",
+   "prompt_tokens": 21104,
+   "lcp_with_previous": 0,
+   "cache_n": 0,
+   "prompt_n": 21104,
+   "prompt_ms": 20096.019,
+   "n_generated": 8,
+   "ids_sha256": "495ebbc9a326fc63"
+  },
+  {
+   "request": "B",
+   "prompt_tokens": 19902,
+   "lcp_with_previous": 19301,
+   "cache_n": 0,
+   "prompt_n": 19902,
+   "prompt_ms": 19513.758,
+   "n_generated": 8,
+   "ids_sha256": "9e8d92a6d090174f"
+  },
+  {
+   "request": "A2",
+   "prompt_tokens": 21300,
+   "lcp_with_previous": 19301,
+   "cache_n": 21100,
+   "prompt_n": 200,
+   "prompt_ms": 300.172,
+   "n_generated": 8,
+   "ids_sha256": "896582259cbdcdbf"
+  },
+  {
+   "request": "B2",
+   "prompt_tokens": 19956,
+   "lcp_with_previous": 19301,
+   "cache_n": 19898,
+   "prompt_n": 58,
+   "prompt_ms": 168.706,
+   "n_generated": 8,
+   "ids_sha256": "999e6f4009b2cbf2"
+  }
+ ]
+}

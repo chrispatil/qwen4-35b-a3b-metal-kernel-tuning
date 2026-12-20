@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 19:33:32 -0800
+Subject: [PATCH] metal: treat touching memory ranges as disjoint in
+ concurrency checks
+
+The interval checker treats two adjacent allocations as conflicting when the new range ends exactly at the old start. One such match can drain a whole concurrent group. Fix only the encoder; leave pre-allocation graph scheduling alone.
+
+Measured (M3 Max, 5 pairs vs base 8b017e5d69f2, exact lane): decode-short +0.17% (SE 0.65), decode-10k +0.25% (SE 0.34), prefill-10k +0.57% (SE 0.08), decode-mtp -0.10% (SE 0.27). [noisy: decode-short]
+
+Candidate: astra-001-half-open-barriers
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-common.cpp | 12 ++++++++----
+ ggml/src/ggml-metal/ggml-metal-common.h   |  2 +-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  2 +-
+ 3 files changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 60a6f6dbb..e9366cb9c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -183,13 +183,15 @@ struct ggml_mem_ranges {
+     std::vector<ggml_mem_range> ranges;
+ 
+     int debug = 0;
++    bool encoding;
+ };
+ 
+-ggml_mem_ranges_t ggml_mem_ranges_init(int debug) {
++ggml_mem_ranges_t ggml_mem_ranges_init(int debug, bool encoding) {
+     auto * res = new ggml_mem_ranges;
+ 
+     res->ranges.reserve(256);
+     res->debug = debug;
++    res->encoding = encoding;
+ 
+     return res;
+ }
+@@ -298,7 +300,9 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
+             continue;
+         }
+ 
+-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
++        // During encoding the tracked addresses span [data, data + alloc_size).
++        // Leave the pre-allocation graph reorder heuristic (and thus fusion order) alone.
++        if (mr.p0 < cmp.p1 && (mr.p1 > cmp.p0 || (!mrs->encoding && mr.p1 == cmp.p0))) {
+             if (mrs->debug > 2) {
+                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
+                         __func__,
+@@ -496,10 +500,10 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
+     std::vector<bool> used(n, false);
+ 
+     // the memory ranges for the set of currently concurrent nodes
+-    ggml_mem_ranges_t mrs0 = ggml_mem_ranges_init(0);
++    ggml_mem_ranges_t mrs0 = ggml_mem_ranges_init(0, false);
+ 
+     // the memory ranges for the set of nodes that haven't been processed yet, when looking forward for a node to reorder
+-    ggml_mem_ranges_t mrs1 = ggml_mem_ranges_init(0);
++    ggml_mem_ranges_t mrs1 = ggml_mem_ranges_init(0, false);
+ 
+     for (int i0 = 0; i0 < n; i0++) {
+         if (used[i0]) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index c86d92b9d..68c1e8718 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -30,7 +30,7 @@ enum ggml_mem_range_type {
+ //
+ typedef struct ggml_mem_ranges * ggml_mem_ranges_t;
+ 
+-ggml_mem_ranges_t ggml_mem_ranges_init(int debug);
++ggml_mem_ranges_t ggml_mem_ranges_init(int debug, bool encoding);
+ void ggml_mem_ranges_free(ggml_mem_ranges_t mrs);
+ 
+ // remove all ranges from the set
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 23405cfe7..6bfd4a698 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -45,7 +45,7 @@ struct ggml_metal_op {
+         this->dev             = dev;
+         this->lib             = ggml_metal_device_get_library(dev);
+         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
+-        this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
++        this->mem_ranges      = ggml_mem_ranges_init(debug_graph, true);
+         this->finfo           = finfo;
+         this->idx_start       = idx_start;
+         this->idx_end         = idx_end;
+-- 
+2.54.0 (Apple Git-157)
+

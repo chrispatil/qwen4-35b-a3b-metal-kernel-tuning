@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 07:23:27 +0000
+Subject: [PATCH] metal: use the idle odd lanes of the K=256 Q6_K matvec for
+ two more rows
+
+Each hc_attn_up / hc_ffn_up row of UD-IQ4_XS is a single 256-weight Q6_K block. Stock gives the odd lanes of a SIMD group block 1, which does not exist, so half the lanes are idle. Those lanes now compute a second pair of rows, and a shuffle restores stock's lane layout before the final sum, so the sum is unchanged. For the 8192-row hyper-connection projection the grid falls from 2048 to 1024 threadgroups; the bytes read are the same. Only the single-token path (one input column) uses it. UD-Q4_K_XL stores these tensors as Q8_0, so this patch is aimed at UD-IQ4_XS.
+
+Measured (M3 Max, 5 pairs vs base 18d79509414c, exact lane, UD-IQ4_XS, llama.cpp b12973): decode-short +1.63% (SE 0.38), decode-10k +1.34% (SE 0.41), prefill-10k +0.14% (SE 0.06), decode-mtp -0.45% (SE 0.26). [noisy: decode-short,decode-10k]
+
+Candidate: astra-iq4xs-003
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  5 +++
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 39 +++++++++++++++++++----
+ 2 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index b4d727606..f8f09e578 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1226,6 +1226,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+             {
+                 nsg = N_SG_Q6_K;
+                 nr0 = N_R0_Q6_K;
++                // Use the otherwise idle lanes for a second set of rows.
++                if (ne00 == 256 && ne11 == 1 && ne01 % (2*nr0*nsg) == 0) {
++                    nr0 *= 2;
++                    suffix = "_packed";
++                }
+             } break;
+         case GGML_TYPE_IQ2_XXS:
+             {
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index e2d129918..bec708f28 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -2253,7 +2253,7 @@ void kernel_mul_mv_q5_K_f32_nb2_impl(
+     }
+ }
+ 
+-template<int nr0, typename args_t>
++template<int nr0, typename args_t, bool pack_rows = false>
+ void kernel_mul_mv_q6_K_f32_impl(
+         args_t args,
+         device const char * src0,
+@@ -2276,12 +2276,13 @@ void kernel_mul_mv_q6_K_f32_impl(
+     const int r1 = tgpig.y;
+     const int im = tgpig.z;
+ 
+-    const int first_row = (r0 * NSG + sgitg) * nr0;
++    const short row_set = pack_rows ? tiisg%2 : 0;
++    const int first_row = (r0 * NSG + sgitg) * (pack_rows ? 2*nr0 : nr0);
+ 
+     const uint i12 = im%FC_mul_mv_ne12;
+     const uint i13 = im/FC_mul_mv_ne12;
+ 
+-    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++    const uint64_t offset0 = (first_row + row_set*nr0)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+     const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+ 
+     device const block_q6_K * x = (device const block_q6_K *) (src0 + offset0);
+@@ -2292,7 +2293,7 @@ void kernel_mul_mv_q6_K_f32_impl(
+     float yl[16];
+ 
+     const short tid = tiisg/2;
+-    const short ix  = tiisg%2;
++    const short ix  = pack_rows ? 0 : tiisg%2;
+     const short ip  = tid/8;         // 0 or 1
+     const short il  = tid%8;
+     const short l0  = 4*il;
+@@ -2341,9 +2342,20 @@ void kernel_mul_mv_q6_K_f32_impl(
+     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+ 
+     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
+-        float sum_all = simd_sum(sumf[row]);
+-        if (tiisg == 0) {
+-            dst_f32[first_row + row] = sum_all;
++        if (pack_rows) {
++            // Restore the stock lane positions and its inactive lanes before each reduction.
++            const float other = simd_shuffle_xor(sumf[row], 1);
++            const float lo = simd_sum(row_set == 0 ? sumf[row] : 0.f);
++            const float hi = simd_sum(row_set == 0 ? other     : 0.f);
++            if (tiisg == 0) {
++                dst_f32[first_row + row]       = lo;
++                dst_f32[first_row + nr0 + row] = hi;
++            }
++        } else {
++            float sum_all = simd_sum(sumf[row]);
++            if (tiisg == 0) {
++                dst_f32[first_row + row] = sum_all;
++            }
+         }
+     }
+ }
+@@ -2361,6 +2373,19 @@ kernel void kernel_mul_mv_q6_K_f32(
+     kernel_mul_mv_q6_K_f32_impl<N_R0_Q6_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
++[[host_name("kernel_mul_mv_q6_K_f32_packed")]]
++kernel void kernel_mul_mv_q6_K_f32_packed(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++
++    kernel_mul_mv_q6_K_f32_impl<N_R0_Q6_K, constant ggml_metal_kargs_mul_mv &, true>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++}
++
+ // ======================= "True" 2-bit
+ 
+ template<int nr0, typename args_t>
+-- 
+2.54.0 (Apple Git-157)
+

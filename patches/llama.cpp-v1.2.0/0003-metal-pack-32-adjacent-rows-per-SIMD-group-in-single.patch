@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:17:17 -0800
+Subject: [PATCH] metal: pack 32 adjacent rows per SIMD group in single-token
+ SSM_CONV
+
+Stock ne1=1 launches (8192,1,1) groups of a single thread for 8192 rows, 30 times per token. Pack up to 32 adjacent independent rows into one SIMD group. Same row kernel, buffers, F32 dot and SILU; no batch path change.
+
+Measured (M3 Max, 5 pairs vs base b8ba9d72209e, exact lane): decode-short +3.73% (SE 0.23), decode-10k +1.95% (SE 1.12), prefill-10k -0.18% (SE 0.08), decode-mtp -0.09% (SE 0.22). [noisy: decode-10k]
+
+Candidate: astra-007-ssm-decode-rows
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-ops.cpp |  5 ++++-
+ ggml/src/ggml-metal/kernels/ssm.metal  | 18 ++++++++++++++----
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index ea73798a6..9cbe7a687 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2010,7 +2010,10 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+         ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
+ 
+-        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne1, ne02, 1, 1, 1);
++        // one thread per row; a single simdgroup per threadgroup keeps the group count high for few rows
++        const int nth = std::min(32, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 - 1)/nth + 1, ne1, ne02, nth, 1, 1);
+     }
+ 
+     if (n_fuse > 1 && ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index c9db89812..2b2c641f6 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -12,16 +12,21 @@ kernel void kernel_ssm_conv_f32_f32(
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    // one thread per row: a threadgroup covers ntg.x consecutive rows of one token
++    const int64_t ir = (int64_t) tgpig.x*ntg.x + tpitg.x;
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
+ 
+     const int64_t nc  = FC_ssm_conv_nc;
++    const int64_t nr  = args.ne01;
+   //const int64_t ncs = args.ne00;
+-  //const int64_t nr  = args.ne01;
+   //const int64_t n_t = args.ne1;
+   //const int64_t n_s = args.ne2;
+ 
++    if (ir >= nr) {
++        return;
++    }
++
+     device const float * s = (device const float *) ((device const char *) src0 + ir*args.nb01 + i2*args.nb00 + i3*args.nb02);
+     device const float * c = (device const float *) ((device const char *) src1 + ir*args.nb11);
+     device       float * x = (device       float *) ((device       char *) dst  + ir*args.nb0  + i2*args.nb1  + i3*args.nb2);
+@@ -43,16 +48,21 @@ kernel void kernel_ssm_conv_f32_f32_4(
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    // one thread per row: a threadgroup covers ntg.x consecutive rows of one token
++    const int64_t ir = (int64_t) tgpig.x*ntg.x + tpitg.x;
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
+ 
+     const int64_t nc  = FC_ssm_conv_nc;
++    const int64_t nr  = args.ne01;
+   //const int64_t ncs = args.ne00;
+-  //const int64_t nr  = args.ne01;
+   //const int64_t n_t = args.ne1;
+   //const int64_t n_s = args.ne2;
+ 
++    if (ir >= nr) {
++        return;
++    }
++
+     device const float4 * s = (device const float4 *) ((device const char *) src0 + ir*args.nb01 + i2*args.nb00 + i3*args.nb02);
+     device const float4 * c = (device const float4 *) ((device const char *) src1 + ir*args.nb11);
+     device       float  * x = (device       float  *) ((device       char *) dst  + ir*args.nb0  + i2*args.nb1  + i3*args.nb2);
+-- 
+2.54.0 (Apple Git-157)
+

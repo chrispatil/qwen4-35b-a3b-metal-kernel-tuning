@@ -1,6 +1,32 @@
 # Changelog
 
-Versions follow the scheme in the [README](README.md#versions-and-updates): this patch set's own Semantic Version, with the pinned upstream `llama.cpp` base in the build metadata (`+llama.cpp-b12973`; the patched server's `--version` normally reports `b12991` on a full-history clone because `llama.cpp` counts git commits, not upstream releases).
+Versions follow the scheme in the [README](README.md#versions-and-updates): this patch set's own Semantic Version, with the pinned upstream `llama.cpp` base in the build metadata (`+llama.cpp-b12973`, `+llama.cpp-v1.2.0`; the patched server's `--version` build number counts git commits, so it is not an upstream release number: `b12991` on `b12973`, `build 13389` on `v1.2.0`, on a full-history clone).
+
+## v1.1.0+llama.cpp-v1.2.0 (2026-12-20)
+
+**Rebase onto `llama.cpp` `v1.2.0` (commit `7b923e60a`), three new patches for `UD-IQ4_XS`, and new measurements.** The 18 patches in `patches/llama.cpp-b12973/` are unchanged and stay available for `59b716523`.
+
+Added:
+
+- **[`patches/llama.cpp-v1.2.0/`](patches/llama.cpp-v1.2.0/README.md): 21 Metal kernel patches (`0001`–`0021`)**, `apply.sh`, `LICENSE-LLAMA.CPP` (reproducible tree `ee692607f0ff101b4cb03c6cfc707224e1859258` on top of `7b923e60a`). Patches 1–18 are the old series rebased with no conflict (the `ggml/src/ggml-metal/` files are byte-identical to the tree we tested). Patches 19–21 are new, written for `UD-IQ4_XS`'s own tensor formats: `astra-iq4xs-001` (`Q4_K` expert down-projection, four rows per SIMD group), `astra-iq4xs-003` (dense `Q6_K` hyper-connection projection, idle lanes take two more rows), `astra-iq4xs-004` (`IQ4_XS` expert gate/up, four rows per group). On `UD-Q4_K_XL` one 10-pair run did not establish a gain or a regression from them (+0.51 ± 0.41 % short decode, −0.20 ± 0.58 % 10k decode, +0.42 ± 0.31 % MTP).
+- **Results on `v1.2.0`, `UD-Q4_K_XL`, one 10-pair run (2026-12-18):** short decode **+15.68 ± 0.20 %** *(noisy: base CV 1.09 %)*, 10k decode **+15.25 ± 0.34 %** *(noisy: base CV 1.17 %)*, 10k prefill **+5.05 ± 0.03 %**, MTP depth-1 **+7.79 ± 0.21 %**. Gate: stock `v1.2.0` is deterministic (62/62), the 21-patch head matched it on 62/62 comparisons plus the 20k/32k checkpoints.
+- **Time to first token, cold prompt cache** (promised to a reader on Bluesky): 50-token prompt **+4.83 ± 0.51 %** *(noisy)*, 141 → 134 ms; 10,000-token prompt **+4.88 ± 0.08 %**, 9.83 → 9.36 s; first request to a freshly started server +3.6 ± 3.3 % *(noisy, SE 3.3 %, ranges overlap, so no gain is claimed; the model files were in the OS file cache, so this is not a cold boot)*.
+- **`UD-IQ4_XS`:** gate, quality checkpoint and speed of the 18-patch head on `b12973`; a second, small loop with 6 candidates (3 kept, 3 reverted); the 21-patch head against stock on `UD-IQ4_XS` (`b12973`, 8 pairs): short decode **+14.14 ± 0.39 %**, 10k decode **+13.90 ± 0.52 %** *(noisy)*, prefill **+5.43 ± 0.09 %**, MTP **+7.82 ± 0.30 %**. [`results/scoreboard-iq4xs.tsv`](results/scoreboard-iq4xs.tsv).
+- **MTP answer quality on all 541 IFEval prompts** (18-patch head, `b12973`): MTP depth 1 428/541 against plain 432/541; no evidence of a loss; a loss of up to about 2.5 points is not excluded.
+- **[`tools/s3a-repro/`](tools/s3a-repro/README.md) and a README section for agent users:** with one slot and agents that share a long system prompt, `--slot-prompt-similarity 0` brought a follow-up's prompt time from about 21 s to 0.15–0.8 s in our tests (stock `59b716523` and master `08c00f2be`; not tested on `v1.2.0`). A pointer to our upstream comment on the related checkpoint problem.
+- [`docs/results.md`](docs/results.md), [`docs/measurement.md`](docs/measurement.md), [`results/cumulative/`](results/cumulative/) and [`results/s3a/`](results/s3a/) extended; [`CREDITS.md`](CREDITS.md) updated.
+
+- **Quality checkpoint on stock `v1.2.0` (2026-12-19), `UD-Q4_K_XL`:** PASS, GPQA 37/50 and IFEval 79/100, 150/150 generations byte-identical to stock `b12973`.
+- **A partial (9 of 10 pairs, indicative, `b12973`) tuned `UD-IQ4_XS` versus tuned `UD-Q4_K_XL` run:** decode +4.92 ± 0.46 % short, +4.48 ± 0.57 % 10k, MTP +2.99 ± 0.07 %, prefill +0.15 ± 0.02 %.
+
+Changed:
+
+- **`UD-IQ4_XS` is the recommended quant from `v1.1`** (decision of 2026-12-20); `UD-Q4_K_XL` was the reference through `v1.0.x`, and the older numbers stay on it. The serving examples now use `UD-IQ4_XS`.
+- README: intro, headline results, compatibility table, correctness section and blind spots now cover two bases and two quants.
+
+**`UD-IQ4_XS` on `v1.2.0` (2026-12-20):** stock `v1.2.0`'s outputs on `UD-IQ4_XS` equal stock `b12973`'s on all 33 gate fixtures except the MTP draft head (the intended `v1.2.0` change); the 21-patch build (`7f92a3036`) is byte-identical to stock `v1.2.0` on `UD-IQ4_XS` on 62/62 gate comparisons over 2 passes and on the 20k/32k checks. A GPQA/IFEval run of the tuned build on `v1.2.0` has not been run yet; on `b12973` the tuned `UD-IQ4_XS` head passed (GPQA 37/50, IFEval 77/100, all 150 generations identical to stock).
+
+Not checked on `v1.2.0`: the quality of the 21-patch build itself (either quant), `UD-IQ4_XS` timing, thinking on, MTP on, the slot-cache setting, MTP answer quality (`v1.2.0` changed the MTP draft head, PR `#33778`).
 
 ## v1.0.1+llama.cpp-b12973 (2026-12-11)
 

@@ -6,7 +6,7 @@ Every speedup number in this repository depends on two things: how we prevent la
 
 ## 1. Benchmark protocol and quiet-Mac rules
 
-All candidate-loop, cumulative stock-vs-head, and tuned MTP-depth speed runs were measured on an **Apple M3 Max MacBook Pro (64 GB unified memory)** on its 140 W AC power adapter, serving `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL`, shard 1 = 24.72 GB + engram shard 2 = 11.5 GB, SHA-256 verified against Hugging Face) through `llama-server -c 16384 -np 1` (single request slot, flash attention auto, default lazy mmap engram `--lazy-mode auto`, `temperature 0`, `cache_prompt false`, `ignore_eos true`). Other experiments used their own stated setups: Phase 1 stock baseline runs (Engram placement, MTP depths, 4-bit formats) used `llama-server -c 12288 -np 1`; quality checkpoints used `llama-server -c 65536 -np 1`; and the separate looped-Qwen4 experiment used 4-bit MLX weights on `mlx-lm`.
+All candidate-loop, cumulative stock-vs-head, and tuned MTP-depth speed runs were measured on an **Apple M3 Max MacBook Pro (64 GB unified memory)** on its 140 W AC power adapter, serving `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL`, shard 1 = 24.72 GB + engram shard 2 = 11.5 GB, SHA-256 verified against Hugging Face) through `llama-server -c 16384 -np 1` (single request slot, flash attention auto, default lazy mmap engram `--lazy-mode auto`, `temperature 0`, `cache_prompt false`, `ignore_eos true`). `v1.1` adds a second model (`UD-IQ4_XS`, same speed protocol, its own stock reference) and a second `llama.cpp` base (`v1.2.0`, with its own stock reference; both arms built with the same compiler). Other experiments used their own stated setups: Phase 1 stock baseline runs (Engram placement, MTP depths, 4-bit formats) used `llama-server -c 12288 -np 1`; quality checkpoints used `llama-server -c 65536 -np 1`; and the separate looped-Qwen4 experiment used 4-bit MLX weights on `mlx-lm`.
 
 ### Four benchmark cases
 
@@ -25,6 +25,24 @@ Each benchmark arm starts two fresh `llama-server` processes—one without MTP (
 - **Noise flags:** any case with paired **`SE > 0.40 %`** or base-arm **`CV > 1.0 %`** is flagged noisy in `scoreboard.tsv`. A non-kept candidate with any noisy case is recorded as `noisy-revert` (and held for potential 10-pair re-measurement) rather than silently discarded.
 - **Quiet-Mac preflight and monitor:** before and every 5 seconds during every benchmark arm, the runner checks: 140 W AC power (battery ≥ 50 %), no heavy desktop apps (`Claude`, `LM Studio`, `Activity Monitor`), Time Machine idle, Spotlight indexing off, no active download processes, non-loopback network receive rate below 5 MB/s averaged over ≥ 20 s (tightened from 1 MB/s after two false aborts on transient 2.5–5.1 MB/s bursts during night 1; real downloads here run 7–27 MB/s), and no competing GPU processes. Idle macOS daemons are recorded, not paused.
 
+### Time to first token
+
+Added in `v1.1` as three opt-in cases of the same paired run (not part of the 5-pair candidate loop). Each arm starts a fresh `llama-server` (`-c 16384 -np 1`, MTP off) for these and sends, in order:
+
+1. **`ttft-first`:** 50 tokens (first 50 of the `decode-short` prompt) as the very first request, with no warm-up. This is the first request to a freshly started server **with the OS file cache warm**, not a cold machine: the heat soak and the server's own start-up warm-up leave the GPU hot and the weight and engram pages mostly resident. It is the noisiest case and is reported separately.
+2. **`ttft-short`:** the same 50 tokens again, prompt cache cold (`cache_prompt` false), server warm.
+3. **`ttft-long`:** the 10,000-token prompt of the prefill case, prompt cache cold.
+
+**Timer and value.** Client side: the clock starts just before the request is sent (so it includes opening the local HTTP connection) and stops at the first streamed chunk that carries a token id or text (`/completion` with `"stream": true`, `n_predict` 2, greedy, token ids as the prompt, so tokenisation time is excluded). It is what a client sees, not the instant the model produced its first token; server start-up is not included. The pair value is 1 / TTFT and the gain is stock TTFT ÷ tuned TTFT − 1 (positive = tuned is faster), with the same pairing, warm-up pair and paired SE as every other case. The noise flags (SE > 0.40 %, base CV > 1.0 %) are applied to these cases by the same rule.
+
+### Memory guard (`v1.1`)
+
+From the `v1.2.0` runs on, timed segments are also checked against memory growth: a segment is **invalid** if the global pageouts, swapouts or swap-ins grow during it, or if the server process's own page-ins grow by more than 8,192 pages (128 MiB) in a counted pair. An invalid pair is discarded and re-run, and more than 2 invalid pairs stop the run (this is what stopped the two stock-`v1.2.0`-versus-`59b716523` runs). **Exception, by design:** the server's page-ins during `ttft-first` are logged, not used to invalidate it, because first-use reads are part of what that case measures (pageouts and swapouts still invalidate it). Page-ins are not checked in the warm-up pair. The page-in counter is the per-process one from `libproc`; `ps`'s own `pagein` column reads 0 for every process on this macOS and cannot be used.
+
+### MTP acceptance in the benchmark
+
+From `v1.2.0` on, the `decode-mtp` case also records the server's `draft_n` and `draft_n_accepted` per pair, so MTP speed is not reported without its acceptance (an upstream change to the draft head, as in `v1.2.0`, changes acceptance independently of kernel speed).
+
 ### Benchmark noise calibration (2026-12-05)
 
 Before running the first candidate, we ran stock (`8b017e5d69f2`) against itself for 10 counted pairs + 1 warm-up pair under quiet night conditions (`20261205T033328Z`):
@@ -32,9 +50,9 @@ Before running the first candidate, we ran stock (`8b017e5d69f2`) against itself
 | Case | Mean gain % | Paired SE % (10 pairs) | SD of paired ratio % | Base CV % | Implied 5-pair SE % |
 |---|---:|---:|---:|---:|---:|
 | `decode-short` | +1.31 | 1.09 | 3.44 | 2.93 | 1.54 |
-| `decode-10k` | +0.88 | 0.53 | 1.67 | 3.04 | 0.75 |
+| `decode-10k` | +0.88 | 0.53 | 1.67 | 3.03 | 0.75 |
 | `prefill-10k` | +0.03 | 0.34 | 1.06 | 1.10 | 0.47 |
-| `decode-mtp` | +0.14 | 0.22 | 0.70 | 2.88 | 0.31 |
+| `decode-mtp` | +0.14 | 0.22 | 0.70 | 2.87 | 0.31 |
 
 All of that excess base CV (~2.9–3.0 %) came from **one unexplained 4-minute episode** (03:23–03:27 UTC) during which *both* arms simultaneously ran ~9 % faster (the display turning off matched its start, not its end; it did not recur over the next ~9 hours). Outside that episode, base CV settled to 0.2–0.6 % and 5-pair paired SE to ~0.2–0.5 % on decode and ~0.04–0.08 % on prefill—meaning a 5-pair run cleanly resolves prefill wins down to ~0.3 % and decode wins above roughly ~1.0–1.2 %.
 
@@ -92,3 +110,13 @@ Settings: explicit Qwen non-thinking sampling (`temperature 0.7`, `top_p 0.8`, `
 **Scoring & verdict:** exact one-sided McNemar test on discordant items for GPQA and IFEval prompt-level accuracy (`FAIL` if `p < 0.05`, `WARN` if `p < 0.20`), plus a prompt-clustered bootstrap on IFEval instructions (`WARN` only), and a non-answer guard. Two back-to-back stock runs (`stock-1` and `stock-2`, 2026-12-04) produced identical results item for item (**GPQA 37/50**, **IFEval 79/100**, 131/154 instructions, 0 discordant).
 
 **Note on IFEval item 1122 rescoring:** early runs on 2026-12-06 showed a 1-item flip on IFEval (78 vs 79, and 80 vs 79 on thinking-low) despite identical model responses. Investigation found that upstream IFEval's verifier calls Python's unseeded `random.choice` on item 1122 (and item 1129, not in our slice) to pick a placeholder letter. After seeding that verifier call and validating response provenance (reviewed across three passes), rescoring the stored responses confirmed **0 discordant items** and **100/100 byte-identical IFEval responses** (plus **50/50 byte-identical GPQA answers**) against stock on every exact-lane checkpoint.
+
+### Quality runs on all 541 IFEval prompts (`v1.1`)
+
+The checkpoint can also run **all 541 prompts of `google/IFEval`** (`--ifeval-all`; 834 instructions) with the GPQA 50 items. Everything else is as above (pinned per-item seeds, `llama-server -c 65536 -np 1 --jinja`, thinking off, the Qwen non-thinking sampler). A 541-prompt run is compared only with other 541-prompt runs; mixing it with a 100-prompt run is marked INVALID. The report adds the exact McNemar test and a Wald interval for the paired difference. These are tripwires with wide intervals (about ±1.5 points at 541 prompts): they cannot show that two runs are equal, only that a loss larger than the interval was not seen.
+
+### Gate on another model or another `llama.cpp` base (`v1.1`)
+
+- **Another model (`UD-IQ4_XS`):** the harness takes a model profile (its own GGUF files, checked against a manifest and SHA-256 list; its own stock reference; its own candidate branch and queue). The fixtures and seeds are the `UD-Q4_K_XL` ones. Eight of the MTP manifests depend on the model and were frozen from the stock run of that model.
+- **Another base (`v1.2.0`):** a new stock reference is built (stock + `qwen4-dump`), the fixture manifests are regenerated and checked against the old ones (only fused-op log lines may differ), stock determinism is re-established (62/62 identical over two passes), and then the tuned head is compared against that reference as before. The gate compares tuned against stock **of the same base**; differences between the bases are examined separately, on the same fixtures, as information, not as a pass/fail.
+

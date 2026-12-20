@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:11:08 -0800
+Subject: [PATCH] metal: count MoE prefill ID-map experts from inputs into
+ shared counters
+
+The prefill MUL_MAT_ID builder uses one group of E threads. In its first pass, each expert thread scans all T*K staged IDs, for E*T*K comparisons. Count from the input side in shared integer counters instead (T*K increments, plus E initializations). Leave stock prefix layout, stable duplicate-aware second pass, matrix kernel and floating operations unchanged.
+
+Measured (M3 Max, 5 pairs vs base 2a1d37f33fc5, exact lane): decode-short -0.28% (SE 0.19), decode-10k -0.59% (SE 0.18), prefill-10k +0.73% (SE 0.06), decode-mtp +0.01% (SE 0.19).
+
+Candidate: astra-019-expert-map-histogram
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/kernels/mul_mm.metal | 43 +++++++-----------------
+ 1 file changed, 13 insertions(+), 30 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm.metal b/ggml/src/ggml-metal/kernels/mul_mm.metal
+index e88648c9d..ebaee94e3 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm.metal
+@@ -285,40 +285,23 @@ kernel void kernel_mul_mm_id_map0(
+     // staging of the ids of ntg tokens
+     threadgroup uint16_t * sids = (threadgroup uint16_t *) (bas + FC_mul_mm_id_map0_ne02);
+ 
+-    // pass 1: count the entries of this expert - every occurrence of this expert within the
+-    // ids is an entry (duplicate ids produce multiple entries for the same token)
+-    uint32_t n_all = 0;
+-
+-    for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
+-        if (i21 + tpitg < args.ne21) {
+-            device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
+-
+-            // 0xFFFF marks a skipped slot, it never matches an expert since ne02 fits in a threadgroup
+-            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+-                const int32_t id = src2_i32[i20];
+-                sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
+-            }
+-        }
+-
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+-
+-        for (short t = 0; t < ntg; t++) {
+-            if (i21 + t >= args.ne21) {
+-                break;
+-            }
+-
+-            threadgroup const uint16_t * sids_t = sids + t*ne20;
++    // Count from the input side: each slot contributes once to its expert's counter.
++    // Integer addition is order independent; the original stable second pass below
++    // still determines the exact order of the entries inside each expert slice.
++    threadgroup atomic_uint * hist = (threadgroup atomic_uint *) shmem;
++    atomic_store_explicit(hist + ide, 0u, memory_order_relaxed);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+-                n_all += sids_t[i20] == ide;
++    for (int t = tpitg; t < args.ne21; t += ntg) {
++        device const int32_t * ids = (device const int32_t *) (src2 + t*args.nb21);
++        FOR_UNROLL (short slot = 0; slot < ne20; ++slot) {
++            const uint id = (uint) (uint16_t) ids[slot];
++            if (id < FC_mul_mm_id_map0_ne02) {
++                atomic_fetch_add_explicit(hist + id, 1u, memory_order_relaxed);
+             }
+         }
+-
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+     }
+ 
+-    cnt[ide] = n_all;
+-
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+     // exclusive prefix sum over the counts: the entries of this expert start at bas[ide] -
+@@ -333,7 +316,7 @@ kernel void kernel_mul_mm_id_map0(
+         device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
+ 
+         for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
+-            const uint32_t n = cnt[e];
++            const uint32_t n = atomic_load_explicit(hist + e, memory_order_relaxed);
+ 
+             bas[e] = base;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

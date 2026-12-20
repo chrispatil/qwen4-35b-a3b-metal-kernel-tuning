@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:20:58 -0800
+Subject: [PATCH] metal: replace MoE prefill ID-map pass 2 scan with chunked
+ bitmap popcount
+
+In kernel_mul_mm_id_map0 (one group of n_expert threads) pass 2 makes every expert thread walk every token of the batch: per thread and token it reads the n_expert_used staged ids, compares each with its expert, and does one unconditional device store. At 512 tokens x 8 picks x 256 experts that is 131,072 token visits (1,048,576 compares and 131,072 stores) to place 4,096 entries. Replace it by a chunked stable rank. Take the entries in flat order f = token*n_expert_used + slot (64-bit loop index, chunk offset and f, token index < n_tokens), 32*W per chunk (W = 8 words per expert at 256 experts, so 256 entries = one per thread). Each entry sets bit (f mod chunk) in its expert's bitmap with a threadgroup atomic OR; after a barrier the entry's slot in the list is expert_base + (entries of earlier chunks) + popcount of the lower bits of its own bitmap; then each expert thread adds the popcount of its words to its base and clears them. 512 tokens need 16 chunks, 3 barriers each, and 4,096 stores instead of 131,072. Pass 1 (histogram), the serial prefix/tile emission, the zero kernel, the matmul and the host dispatch are untouched; the host only changes the threadgroup-memory size (bitmaps replace the uint16 id staging).
+
+Measured (M3 Max, 5 pairs vs base 4d71c2039357, exact lane): decode-short -0.12% (SE 0.43), decode-10k -0.30% (SE 0.36), prefill-10k +0.52% (SE 0.05), decode-mtp +0.42% (SE 0.17). [noisy: decode-short]
+
+Candidate: astra-029-moe-map-rank
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  7 +-
+ ggml/src/ggml-metal/kernels/mul_mm.metal  | 85 +++++++++++++----------
+ 2 files changed, 52 insertions(+), 40 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 14ec6b15a..440996263 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "ggml-impl.h"
+ 
++#include <algorithm>
+ #include <cassert>
+ #include <memory>
+ #include <string>
+@@ -1405,8 +1406,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(g
+         ggml_metal_cv_free(cv);
+     }
+ 
+-    // per expert: entry count + base offset, followed by the staging of the ids of ntg tokens
+-    res.smem = 2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t);
++    // per expert: entry count + base offset, followed by W rank bitmap words per expert (W as in kernel_mul_mm_id_map0)
++    const int W = std::max(1, std::min(8, std::min(ne02/32, 2048/ne02)));
++
++    res.smem = 2*(size_t) ne02*sizeof(uint32_t) + (size_t) W*ne02*sizeof(uint32_t);
+     res.smem = GGML_PAD(res.smem, 16);
+ 
+     return res;
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm.metal b/ggml/src/ggml-metal/kernels/mul_mm.metal
+index ebaee94e3..dd7827338 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm.metal
+@@ -282,8 +282,14 @@ kernel void kernel_mul_mm_id_map0(
+     threadgroup uint32_t * cnt = (threadgroup uint32_t *) (shmem);
+     threadgroup uint32_t * bas = cnt + FC_mul_mm_id_map0_ne02;
+ 
+-    // staging of the ids of ntg tokens
+-    threadgroup uint16_t * sids = (threadgroup uint16_t *) (bas + FC_mul_mm_id_map0_ne02);
++    // rank bitmaps of one chunk of entries, W words per expert (W must match ggml_metal_library_get_pipeline_mul_mm_id_map0)
++    const short W = max(1, min(8, min(FC_mul_mm_id_map0_ne02/32, 2048/FC_mul_mm_id_map0_ne02)));
++
++    threadgroup atomic_uint * bits = (threadgroup atomic_uint *) (bas + FC_mul_mm_id_map0_ne02);
++
++    for (short w = 0; w < W; ++w) {
++        atomic_store_explicit(bits + ide*W + w, 0u, memory_order_relaxed);
++    }
+ 
+     // Count from the input side: each slot contributes once to its expert's counter.
+     // Integer addition is order independent; the original stable second pass below
+@@ -336,61 +342,64 @@ kernel void kernel_mul_mm_id_map0(
+ 
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-    // pass 2: write the entries of this expert into its slice of the compact list
++    // pass 2: write the entries of every expert into its slice of the compact list, in ascending order of the
++    // flat entry index f = token*ne20 + slot. A chunk of 32*W consecutive entries is ranked at once: each entry sets
++    // its bit in the bitmap of its expert, and its position in the slice is the number of lower bits set in that
++    // bitmap on top of the entries of the earlier chunks
+     device int32_t * ids_i32 = (device int32_t *) (hids);
+ 
+-    uint32_t ient = bas[ide];
++    const uint64_t n_flat  = (uint64_t) args.ne21*ne20;
++    const uint64_t n_chunk = min((uint64_t) 32*W, (uint64_t) ntg);
+ 
+-    for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
+-        if (i21 + tpitg < args.ne21) {
+-            device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
+-
+-            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+-                sids[tpitg*ne20 + i20] = src2_i32[i20];
+-            }
+-        }
++    for (uint64_t c0 = 0; c0 < n_flat; c0 += n_chunk) {
++        const uint64_t f = c0 + tpitg;
+ 
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
++        uint e = FC_mul_mm_id_map0_ne02; // no expert
+ 
+-        for (short t = 0; t < ntg; t++) {
+-            if (i21 + t >= args.ne21) {
+-                break;
+-            }
++        if (tpitg < n_chunk && f < n_flat) {
++            const uint64_t t = f/ne20; // < ne21, since f < n_flat
+ 
+-            threadgroup const uint16_t * sids_t = sids + t*ne20;
++            device const int32_t * src2_i32 = (device const int32_t *) (src2 + t*args.nb21);
+ 
+-            short first = -1;
+-            short n_ents = 0;
++            const uint id = (uint) (uint16_t) src2_i32[f - t*ne20];
+ 
+-            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+-                const short hit = sids_t[i20] == ide;
++            if (id < FC_mul_mm_id_map0_ne02) {
++                e = id;
+ 
+-                first = hit && first < 0 ? i20 : first;
+-                n_ents += hit;
++                atomic_fetch_or_explicit(bits + e*W + (tpitg >> 5), 1u << (tpitg & 31), memory_order_relaxed);
+             }
++        }
+ 
+-            // one store per token for every thread, regardless of the match - conditional
+-            // stores of the divergent lanes are very slow - the dummy value of the tokens
+-            // without a match lands on the padding slot of this slice and is never read
+-            ids_i32[ient] = first >= 0 ? (i21 + t)*ne20 + first : 0;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-            if (n_ents > 1) {
+-                // duplicate ids: the remaining matches of this token
+-                short j = 1;
++        if (e < FC_mul_mm_id_map0_ne02) {
++            uint rank = bas[e];
+ 
+-                FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+-                    if (sids_t[i20] == ide && i20 != first) {
+-                        ids_i32[ient + j] = (i21 + t)*ne20 + i20;
+-                        j += 1;
+-                    }
+-                }
++            for (short w = 0; w < (short) (tpitg >> 5); ++w) {
++                rank += popcount(atomic_load_explicit(bits + e*W + w, memory_order_relaxed));
+             }
+ 
+-            ient += n_ents;
++            rank += popcount(atomic_load_explicit(bits + e*W + (tpitg >> 5), memory_order_relaxed) & ((1u << (tpitg & 31)) - 1u));
++
++            ids_i32[rank] = (int32_t) f;
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        uint n = 0;
++
++        for (short w = 0; w < W; ++w) {
++            n += popcount(atomic_load_explicit(bits + ide*W + w, memory_order_relaxed));
++            atomic_store_explicit(bits + ide*W + w, 0u, memory_order_relaxed);
+         }
+ 
++        bas[ide] += n;
++
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+     }
++
++    // the padding entry after the slice is never read by kernel_mul_mm_id
++    ids_i32[bas[ide]] = 0;
+ }
+ 
+ // kernel_mul_mm_id only writes the rows that an expert owns, so the skipped rows are zeroed here
+-- 
+2.54.0 (Apple Git-157)
+

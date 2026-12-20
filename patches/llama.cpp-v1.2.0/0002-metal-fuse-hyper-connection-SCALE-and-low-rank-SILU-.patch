@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 19:58:23 -0800
+Subject: [PATCH] metal: fuse hyper-connection SCALE and low-rank SILU into one
+ dispatch
+
+Each of the 80 hc mixes per decode token runs MUL_MAT(hc_down_inject) -> SCALE(1/hc, whole [lo+hc,T] rows) -> VIEW -> SILU(lo columns) -> MUL_MAT(hc_gate) -> HC_PRE as a serial chain (no concurrency: each node needs a barrier). SCALE and SILU are adjacent in the encoded node list (in steady-state decode traces: 320 SCALE,UNARY,hc_gate triplets over 4 graph computes = 80 per graph; the 4 head-mixer ones are not matched: their SILU reads the SCALE directly, not a view). One new kernel writes the scale result for all columns and the silu result for the first n_lo columns, replacing two dispatches and one barrier by one dispatch.
+
+Measured (M3 Max, 5 pairs vs base 29ee947a0079, exact lane): decode-short +1.23% (SE 0.56), decode-10k +1.29% (SE 0.22), prefill-10k -0.03% (SE 0.07), decode-mtp +1.16% (SE 0.33). [noisy: decode-short]
+
+Candidate: astra-002-hc-scale-silu
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  11 +++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  11 +++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 113 ++++++++++++++++++++++
+ ggml/src/ggml-metal/kernels/unary.metal   |  27 ++++++
+ 5 files changed, 163 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index ec52e3ac5..a934f9ca5 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -315,6 +315,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_scale_silu(ggml_metal_library_t lib) {
++    const char * name = "kernel_scale_silu_f32";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_glu(ggml_metal_library_t lib, const ggml_tensor * op) {
+     GGML_ASSERT(ggml_is_contiguous_1(op->src[0]));
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 32ac36ee1..594bcc97f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -118,6 +118,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_diag
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_repeat            (ggml_metal_library_t lib, enum ggml_type tsrc);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat            (ggml_metal_library_t lib, enum ggml_type tsrc);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary             (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_scale_silu        (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_silu_back         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_glu               (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sum               (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 79c0c499f..561123183 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -256,6 +256,17 @@ typedef struct {
+     float    max;
+ } ggml_metal_kargs_unary;
+ 
++typedef struct {
++    int32_t  ne00;
++    int32_t  ne01;
++    int32_t  n_silu;
++    uint64_t nb01;
++    uint64_t nb1;
++    uint64_t nb_s1;
++    float    scale;
++    float    bias;
++} ggml_metal_kargs_scale_silu;
++
+ typedef struct {
+     int32_t  ne00;
+     int32_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 6bfd4a698..ea73798a6 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -823,9 +823,122 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// SCALE immediately followed by the SILU of the leading columns of its result (the hyper-connection mixer: the
++// 1/hc scale of the [low rank + hc, T] rows, then silu of the low-rank columns, read through a VIEW of the scale
++// result). this is decided here only: the fusion table, the graph optimizer's grouping and the alloc deps stay as
++// they are, and nothing is fused where the table already fuses one of the two nodes.
++static bool ggml_metal_op_can_fuse_scale_silu(ggml_metal_op_t ctx, int idx) {
++    if (!ctx->use_fusion() || idx + 1 >= ctx->n_nodes()) {
++        return false;
++    }
++
++    const ggml_tensor * sc = ctx->node(idx);
++    const ggml_tensor * un = ctx->node(idx + 1);
++
++    if (sc->op != GGML_OP_SCALE || un->op != GGML_OP_UNARY || ggml_get_unary_op(un) != GGML_UNARY_OP_SILU || un->src[1]) {
++        return false;
++    }
++
++    if ((sc->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (un->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++        return false;
++    }
++
++    // no table fusion may start at either node
++    int n = 1;
++    if (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n) || ctx->can_fuse(idx + 1, GGML_METAL_FUSION_FULL, &n)) {
++        return false;
++    }
++
++    const ggml_tensor * src = sc->src[0];
++    const ggml_tensor * v   = un->src[0];
++
++    if (v->op != GGML_OP_VIEW || v->view_src != sc || v->view_offs != 0) {
++        return false;
++    }
++
++    if (src->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || un->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32) {
++        return false;
++    }
++
++    // 2D, unit element stride; the silu columns are the first un->ne[0] columns of every scale row
++    if (sc->ne[2] != 1 || sc->ne[3] != 1 || un->ne[2] != 1 || un->ne[3] != 1) {
++        return false;
++    }
++
++    if (!ggml_is_contiguous_rows(src) || !ggml_is_contiguous(sc) || !ggml_is_contiguous(un)) {
++        return false;
++    }
++
++    if (v->ne[1] != sc->ne[1] || v->ne[0] > sc->ne[0] || v->nb[0] != sizeof(float) || v->nb[1] != sc->nb[1] ||
++            un->ne[0] != v->ne[0] || un->ne[1] != v->ne[1]) {
++        return false;
++    }
++
++    // allocated footprints: the two outputs are disjoint, the silu output is disjoint from the input, and the
++    // scale output either is disjoint from the input or maps onto it element for element (in place)
++    // Use the ggml allocation addresses, not MTLBuffer identity: a large shared allocation
++    // can be mapped by overlapping Metal buffer windows.
++    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
++        const uintptr_t pa = (uintptr_t) a->data;
++        const uintptr_t pb = (uintptr_t) b->data;
++        return pa <= pb ? pb - pa < ggml_nbytes(a) : pa - pb < ggml_nbytes(b);
++    };
++    if (!sc->data || !un->data || !src->data || overlap(sc, un) || overlap(un, src)) {
++        return false;
++    }
++    if (overlap(sc, src) && !(sc->data == src->data && sc->nb[1] == src->nb[1] && ggml_are_same_shape(sc, src))) {
++        return false;
++    }
++    if (sc->ne[0] > INT32_MAX - 255 || sc->ne[1] > INT32_MAX) {
++        return false;
++    }
++
++    return true;
++}
++
++static int ggml_metal_op_scale_silu(ggml_metal_op_t ctx, int idx) {
++    const ggml_tensor * sc = ctx->node(idx);
++    const ggml_tensor * un = ctx->node(idx + 1);
++
++    // the silu node's reads of the scale result are satisfied inside the dispatch, it needs no barrier of its own
++    if (!ggml_metal_op_concurrency_check(ctx, un)) {
++        ggml_metal_op_concurrency_reset(ctx);
++    }
++
++    ggml_metal_kargs_scale_silu args = {
++        /*.ne00   =*/ (int32_t) sc->ne[0],
++        /*.ne01   =*/ (int32_t) sc->ne[1],
++        /*.n_silu =*/ (int32_t) un->ne[0],
++        /*.nb01   =*/ sc->src[0]->nb[1],
++        /*.nb1    =*/ sc->nb[1],
++        /*.nb_s1  =*/ un->nb[1],
++        /*.scale  =*/ ggml_get_op_params_f32(sc, 0),
++        /*.bias   =*/ ggml_get_op_params_f32(sc, 1),
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_scale_silu(ctx->lib);
++
++    const int nth = MIN(256, args.ne00);
++    const int nk0 = (args.ne00 + nth - 1)/nth;
++
++    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
++    ggml_metal_encoder_set_bytes   (ctx->enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(sc->src[0]), 1);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(sc), 2);
++    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(un), 3);
++
++    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, nk0, args.ne01, 1, nth, 1, 1);
++
++    return 2;
++}
++
+ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    if (op->op == GGML_OP_SCALE && ggml_metal_op_can_fuse_scale_silu(ctx, idx)) {
++        return ggml_metal_op_scale_silu(ctx, idx);
++    }
++
+     // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node
+     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
+         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
+diff --git a/ggml/src/ggml-metal/kernels/unary.metal b/ggml/src/ggml-metal/kernels/unary.metal
+index c3e075a30..45707f532 100644
+--- a/ggml/src/ggml-metal/kernels/unary.metal
++++ b/ggml/src/ggml-metal/kernels/unary.metal
+@@ -465,3 +465,30 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
+ 
+ template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
+ template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
++
++// SCALE of a [ne00, ne01] matrix, fused with the SILU of the first n_silu columns of each row.
++// each element is computed exactly as in kernel_unary_impl (OP_UNARY_NUM_SCALE, then OP_UNARY_NUM_SILU on the stored f32 result)
++kernel void kernel_scale_silu_f32(
++        constant ggml_metal_kargs_scale_silu & args,
++        device const char * src0,
++        device       char * dst,
++        device       char * dst_silu,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int i0 = tgpig.x*ntg.x + tpitg.x;
++    const int i1 = tgpig.y;
++
++    if (i0 >= args.ne00) {
++        return;
++    }
++
++    const float x = ((device const float *) (src0 + i1*args.nb01))[i0];
++    const float s = args.scale * x + args.bias;
++
++    ((device float *) (dst + i1*args.nb1))[i0] = s;
++
++    if (i0 < args.n_silu) {
++        ((device float *) (dst_silu + i1*args.nb_s1))[i0] = s / (1 + exp(-s));
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

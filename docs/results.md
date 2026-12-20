@@ -1,8 +1,115 @@
 # Per-patch results, cumulative milestones, and full tables
 
-This page is the complete numerical ledger for the **18 kept Metal kernel patches** (out of **51 candidate runs** across **44 unique candidates**, all authored by GPT-6.2 Astra on the exact lane) on an **Apple M3 Max (64 GB)**, `llama.cpp` `59b716523` (`b12973`), `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_XL`, single stream (`-np 1`), AC 140 W power.
+This page is the complete numerical ledger for the **18 kept Metal kernel patches** of the first loop (out of **51 candidate runs** across **44 unique candidates**, all authored by GPT-6.2 Astra on the exact lane) on an **Apple M3 Max (64 GB)**, `llama.cpp` `59b716523` (`b12973`), `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_XL`, single stream (`-np 1`), AC 140 W power. Since `v1.1` it also holds the results for the 21-patch series on `llama.cpp` `v1.2.0` and for the second loop on `UD-IQ4_XS` (3 more kept patches); those come first, under [v1.1 results](#v11-results-llamacpp-v120-ud-iq4_xs-and-mtp-quality). The sections from [Cumulative stock-versus-head milestones](#cumulative-stock-versus-head-milestones) on describe `b12973` unless a heading says otherwise.
 
 **Important reading rule:** every candidate patch was timed against the build immediately before it (its `base` commit), **not** against unmodified stock. Per-patch percentages therefore **do not add up**. Cumulative speedups against stock `59b716523` come only from the separate 10-pair stock-versus-head runs below. Every noise flag (`SE > 0.40 %` or `base CV > 1.0 %`) is reported explicitly.
+
+---
+
+## v1.1 results: `llama.cpp` `v1.2.0`, `UD-IQ4_XS` and MTP quality
+
+### Cumulative run on `v1.2.0` (2026-12-18)
+
+Run `20261218T095938Z`. Tuned head `7f92a3036619` (21 patches + `qwen4-dump`) against stock `v1.2.0` + `qwen4-dump` (`e374b94bb033`). `UD-Q4_K_XL`, `-c 16384 -np 1`, M3 Max 64 GB, AC 140 W, `quiet: clear`, no monitor events, both arms built with AppleClang 21.0.0 (`clang-2100.5.3.3`), 1 warm-up pair + 10 counted pairs; one extra pair was discarded by the memory guard (swap-ins +4 in the tuned arm). Exact token ids were required to match between the arms and did. Cells show mean / median (CV). Noise flag: paired SE > 0.40 % or base CV > 1.0 % (applied by me to this run).
+
+| Case | Stock `v1.2.0` mean / median (CV) | Tuned mean / median (CV) | Mean paired gain ± SE | Median per-pair gain | Noise flag |
+|---|---:|---:|---:|---:|---|
+| Short decode (128 → +256 tok) | 59.87 / 59.57 (1.09 %) | 69.25 / 69.24 (1.11 %) | **+15.68 ± 0.20 %** | +15.64 % | noisy: base CV 1.09 % |
+| 10k decode (10k → +128 tok) | 57.79 / 57.53 (1.17 %) | 66.60 / 66.49 (0.72 %) | **+15.25 ± 0.34 %** | +15.08 % | noisy: base CV 1.17 % |
+| 10k prefill | 1,015.57 / 1,015.60 (0.08 %) | 1,066.87 / 1,067.22 (0.11 %) | **+5.05 ± 0.03 %** | +5.05 % | clean |
+| MTP depth-1 chat decode | 72.90 / 72.90 (0.50 %) | 78.57 / 78.55 (0.44 %) | **+7.79 ± 0.21 %** | +7.96 % | clean |
+
+MTP accepted/drafted over the counted pairs: stock 4,890 / 6,590 = 0.742; tuned 4,890 / 6,590 = 0.742. Per-pair values: [`../results/cumulative/v1.2.0-20261218T095938Z-pairs.tsv`](../results/cumulative/v1.2.0-20261218T095938Z-pairs.tsv); summary: [`../results/cumulative/v1.2.0-20261218T095938Z.md`](../results/cumulative/v1.2.0-20261218T095938Z.md). In the harness output the stock arm is stored under the key `head` (its code calls the first arm the "head"), so the TSV's `stock_value` column is the stock arm.
+
+### Time to first token (`v1.2.0` run, 2026-12-18)
+
+Same run. Cells are the median time to first token (min–max over 10 counted pairs). The paired gain is the ratio of speeds (stock TTFT ÷ tuned TTFT − 1). Method: [measurement.md](measurement.md#time-to-first-token).
+
+| Case | Stock `v1.2.0` | Tuned | Mean paired gain ± SE | Median per-pair gain | Noise flag |
+|---|---:|---:|---:|---:|---|
+| First request to a fresh server, 50 tokens | 160 ms (146 ms–164 ms) | 151 ms (141 ms–165 ms) | **+3.62 ± 3.28 %** | +5.64 % | noisy: SE 3.28 %, base CV 4.66 % |
+| 50 tokens, prompt cache cold, server warm | 141 ms (136 ms–144 ms) | 134 ms (133 ms–135 ms) | **+4.83 ± 0.51 %** | +4.83 % | noisy: SE 0.51 %, base CV 1.43 % |
+| 10,000 tokens, prompt cache cold | 9.83 s (9.81 s–9.85 s) | 9.36 s (9.35 s–9.44 s) | **+4.88 ± 0.08 %** | +4.95 % | clean |
+
+### Stock `v1.2.0` against stock `59b716523` (indicative only)
+
+Two comparison runs on 2026-12-18, both **stopped early by the memory guard** (after 5 and 6 counted pairs); the harness kept only the per-pair ratios it printed, no raw values and no MTP acceptance. Mean ± SE of those ratios (`v1.2.0` ÷ `59b716523` − 1); the "both" column pools the 11 pairs.
+
+| Case | Run 1 (5 pairs) | Run 2 (6 pairs) | Both (11 pairs) |
+|---|---:|---:|---:|
+| `decode-short` | +0.10 ± 0.25 % | +0.86 ± 0.22 % | +0.51 ± 0.19 % |
+| `decode-10k` | −0.60 ± 0.75 % | +1.14 ± 0.52 % | +0.35 ± 0.50 % |
+| `prefill-10k` | +1.38 ± 0.19 % | +0.97 ± 0.03 % | +1.15 ± 0.10 % |
+| `decode-mtp` | −1.15 ± 0.31 % | −1.19 ± 0.07 % | −1.17 ± 0.14 % |
+| `ttft-first` | −4.45 ± 2.44 % | −3.92 ± 2.70 % | −4.16 ± 1.75 % |
+| `ttft-short` | −1.44 ± 0.74 % | −1.97 ± 0.15 % | −1.73 ± 0.33 % |
+| `ttft-long` | +1.04 ± 0.04 % | +1.05 ± 0.03 % | +1.05 ± 0.03 % |
+
+Reading (indicative only, from the two stopped runs; no upstream speed-up or slow-down is established): the pooled ratios suggest about +1 % on 10k prefill and on `ttft-long`, about −1.2 % on MTP decode (mixes the new draft head's acceptance with speed; acceptance was not recorded), and about −1.7 % on `ttft-short`; both decode cases are within about 1 % of zero (10k decode changes sign between the runs). Why they stopped: the guard tripped on page-in bursts of a fixed size (47,134–47,146 pages, about 736 MiB) in 4 of the 6 invalid segments, the other two being 27,561 pages and a swap-in of 4 pages; no pageouts or swapouts. The bursts hit whichever build ran next (the `59b716523` arm in run 1, the `v1.2.0` arm in run 2), only from pair 6–7 on, and a comparison with both arms on `v1.2.0` had no invalid page-in pair. My guess, not verified, is that alternating two builds pushes the file cache over its limit.
+
+### Stock `v1.2.0` against stock `59b716523`: gate fixtures (CPU comparison of the reference hashes)
+
+Stock `v1.2.0`'s target-model logits are **byte-identical** to stock `59b716523`'s on all 19 non-MTP fixtures (decode ×4, 3k indexer, prefill ×2, `-ub` chunks ×10, long 20k/32k) and on the `mtp-hidden` and `mtp-replay` fixtures: every checked row has the same hash. Only the MTP draft head differs (PR `#33778`, a full-width norm in the draft head): on the `mtp-draft-head` fixtures 25 of 126 draft rows change their top-1 token (16 where stock's margin was ≥ 1.0) and the mean draft NLL changes by +0.19 (max absolute 3.50). The new fixture manifests differ from the `b12973` ones only by two fused-op log lines: "direct depthwise conv enabled" (a new upstream PLE convolution path) and "Flash Attention over K/V rows not supported, set to disabled" (so the sparse-attention row-list path stays off on Metal).
+
+### Quality checkpoint on stock `v1.2.0` (2026-12-19)
+
+Stock `v1.2.0` (`UD-Q4_K_XL`, `-c 65536 -np 1 --jinja`, thinking off, MTP off, same seeds and sampler as the `b12973` reference run): **QUALITY PASS** against the stock `b12973` reference: GPQA 37/50 vs 37/50 and IFEval 79/100 vs 79/100 (131/154 instructions), 0 discordant items either way. All 150 generations are byte-identical to the reference's (reasoning and final text compared per item). Not run: the same on the 21-patch build, MTP on, thinking on. Run folder `harness/quality/runs/20261219T113228Z-stock-v120` (not published). Memory peak: server RSS 40.5 GiB, no swap-outs.
+
+### Gate on `v1.2.0`
+
+| Check | Result |
+|---|---|
+| Stock `v1.2.0` against its own reference (determinism), 2 passes | 62/62 identical |
+| 21-patch head `7f92a3036619` against stock `v1.2.0`, 2 passes | 62/62 identical |
+| 20k and 32k long-context checkpoints, head against stock `v1.2.0` | identical |
+| Rebase | 21 patches + 3 tool patches cherry-picked onto `v1.2.0` with no conflict |
+| `apply.sh` on a clean clone | 21 patches applied, `llama-server` built, tree `ee692607f0ff` |
+
+### `UD-IQ4_XS` (all runs)
+
+Quality, gate and speed of the 18-patch head, the second loop, and the 21-patch head. See the README section [A smaller quant](../README.md#a-smaller-quant-ud-iq4_xs) for the story; the numbers:
+
+| Run | Date | Head → base | Pairs | Short decode | 10k decode | 10k prefill | MTP depth 1 | Notes |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| 18 patches vs stock, `UD-IQ4_XS` | 2026-12-13 | `7521efd5e` vs `59b716523` | 10 | +9.91 ± 0.45 % | +9.46 ± 0.69 % | +4.92 ± 0.23 % | +5.10 ± 0.35 % | decode and prefill noisy (base CV 1.25 / 1.29 / 3.62 %); medians 63.27 → 69.87, 61.44 → 67.62, 964.5 → 1,013.3, 74.75 → 78.67; lid closed, Energy Mode Automatic; stock values drifted up during the run |
+| 21 patches vs stock, `UD-IQ4_XS` | 2026-12-16 | `8152985bf35c` vs `59b716523` + tool | 8 | +14.14 ± 0.39 % | +13.90 ± 0.52 % | +5.43 ± 0.09 % | +7.82 ± 0.30 % | 10k decode noisy (SE 0.52 %, base CV 1.01 %); medians 62.50 → 71.68, 60.91 → 69.52, 1,007.1 → 1,062.7, 74.93 → 80.91; heat soak 480 s; `quiet: clear`; the harness note on this run mentions a possible warm-up drift in absolute speeds |
+| 18 patches vs 18 + 3, `UD-Q4_K_XL` | 2026-12-17 | `7521efd5e9ae` vs `8152985bf35c` | 10 | +0.51 ± 0.41 % | −0.20 ± 0.58 % | −0.005 ± 0.047 % | +0.42 ± 0.31 % | decode noisy; one counted pair discarded by the memory guard (pageouts +7); medians 69.01 → 69.87, 67.21 → 66.92, 1,062.3 → 1,061.6, 79.27 → 79.61 |
+
+Quality and gate for the 18-patch head on `UD-IQ4_XS` (2026-12-13): all 33 fixtures identical to stock in two passes (5,132 + 130 + 3,810 rows and records); GPQA 50 37/50 and IFEval 100 77/100 (128/154 instructions) for stock and tuned, McNemar *p* = 1.0, no unanswered or truncated items, all 150 stored generations byte-identical (for reference, `UD-Q4_K_XL` stock: 37/50 and 79/100, 131/154). The 8 model-dependent MTP manifests were frozen from the stock `UD-IQ4_XS` run itself, so for those the stock-vs-tuned hash comparison is the real test; the draft-head fixtures read their input rows from `UD-Q4_K_XL`.
+
+How the 18 patches map onto `UD-IQ4_XS` (tensor types read from the GGUF headers; "fires" = its Metal pipeline appears in a probe run, presence not counts):
+
+| Patch(es) | On `UD-IQ4_XS` |
+|---|---|
+| 1, 2, 3, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18 (15 patches) | fire as on `UD-Q4_K_XL` (patches 1, 3 and 13 have no pipeline of their own and were judged by code reading) |
+| 4 (`astra-008`, `Q8_0` short-K) | mostly not: its main use, the hyper-connection `up` projections, is `Q6_K` here; one use per token remains (output head), count from tensor shapes |
+| 7 (`astra-013`, `Q5_K` expert down) | only in the MTP draft block (`blk.40`); the 40 main layers' down projection is `Q4_K` |
+| 9 (`astra-017`, hc gate + `HC_PRE`) | never |
+
+On `v1.2.0` (2026-12-20): stock `v1.2.0` on `UD-IQ4_XS` against stock `b12973` (CPU comparison of the reference hashes): identical on all fixtures except the two MTP draft-head fixtures (28 of 126 draft rows change their top-1 token, 17 of them where stock's margin was ≥ 1.0; mean draft NLL +0.19, max absolute 3.43). The 21-patch head `7f92a3036` against stock `v1.2.0` on `UD-IQ4_XS`: 62/62 identical over 2 passes (324 s), long 20k and 32k checks 65/65 identical each. No quality run and no timing of the tuned build on `UD-IQ4_XS` and `v1.2.0`.
+
+All candidates of the second loop (6 runs) are in [`../results/scoreboard-iq4xs.tsv`](../results/scoreboard-iq4xs.tsv) and in the table in the README.
+
+### Full IFEval (541 prompts) with MTP (2026-12-15)
+
+See the README section [MTP and answer quality](../README.md#mtp-and-answer-quality-full-ifeval) for the table, the limits and the setup. Additional numbers: GPQA 50 (frozen items) with MTP depth 1: 2 lost, 0 gained against plain (35/50 vs 37/50); plain re-seeded 39/50 (3 lost, 5 gained). Instruction-level, prompt-clustered bootstrap: MTP depth 1 −0.6 points (95 % CI −1.8 … +0.6, one-sided *p*(worse) 0.180); plain re-seeded +1.0 (CI −1.1 … +3.1). Runs took 61–67 minutes of IFEval wall time each under normal machine use (not a speed measurement).
+
+### One-slot prompt cache (`--slot-prompt-similarity 0`)
+
+Result files: [`../results/s3a/`](../results/s3a/). Tables and limits are in the README section [Agents on one slot](../README.md#agents-on-one-slot-sharing-a-long-system-prompt). In the real-agent run (8 requests, private text, `59b716523`, `-c 65536 -np 1 --cache-ram 4096`), default against `--slot-prompt-similarity 0`:
+
+| Request | Tokens processed, default / flag | Server prompt time, default / flag | Tokens reused with the flag |
+|---|---:|---:|---:|
+| root-1 (first) | 21,186 / 21,186 | 21.91 / 21.62 s | 0 |
+| sub1-1 | 19,896 / 19,896 | 21.82 / 20.84 s | 0 |
+| sub2-1 | 519 / 519 | 0.71 / 0.69 s | 19,380 (checkpoint, both settings) |
+| sub3-1 | 518 / 518 | 0.70 / 0.69 s | 19,380 (checkpoint, both settings) |
+| root-2 (follow-up) | 21,372 / 190 | 24.00 / 0.39 s | 21,182 |
+| sub1-2 (follow-up) | 19,940 / 558 | 21.80 / 0.79 s | 19,382 |
+| sub2-2 (follow-up) | 19,943 / 48 | 20.63 / 0.15 s | 19,895 |
+| sub3-2 (follow-up) | 19,942 / 560 | 20.80 / 0.78 s | 19,382 |
+
+Exactness against a fresh read (greedy token ids from log-probabilities): root-2, sub1-2 and sub3-2 identical; sub2-2 generated 2 tokens from a fresh read and 40 after the restore (first token equal). Two more runs with the flag, and a run with stock's own in-slot reuse (no host cache, default similarity), gave the same 40 tokens as the restore every time, so the difference also appears when state is reused without the host cache. A plausible explanation is the different batch shape (a 48-token batch after 19,895 reused tokens, against one 19,943-token prompt processed in chunks); I did not compare full state or logits and ran no experiment that isolates it, so it is not shown to be the cause. Saved states: 550.7–586.2 MiB; at most 2 cache entries (1,832 MiB, cap 4,096). Lowest free + inactive memory during the runs 27.1 GiB (default) and 23.6 GiB (flag); largest process RSS 27.9 / 31.9 GiB. Normal use, not a quiet benchmark, one run per setting.
 
 ---
 
@@ -14,7 +121,7 @@ Each row below is an independent **10 counted pairs + 1 warm-up pair** alternati
 |---|---|---:|---:|---:|---:|---|
 | After 2 keeps (`2026-12-05 06:42`) | `b8ba9d722` | 59.74 → 60.12 (**+0.64 ± 0.27 %**) | 58.17 → 58.66 (**+0.85 ± 0.32 %**) | 1,005.8 → 1,011.2 (**+0.53 ± 0.13 %**) | 73.77 → 74.63 (**+1.16 ± 0.10 %**) | none |
 | After 5 keeps (`2026-12-05 10:49`) | `1ad41f5f0` | 59.63 → 63.53 (**+6.53 ± 0.33 %**) | 58.19 → 61.94 (**+6.45 ± 0.63 %**) *(noisy)* | 1,006.0 → 1,014.9 (**+0.88 ± 0.04 %**) | 73.85 → 74.69 (**+1.14 ± 0.12 %**) | `decode-10k` (SE 0.63 %, base CV 1.14 %) |
-| After 8 keeps (`2026-12-05 12:55`) | `ed51ea530` | 59.35 → 65.21 (**+9.88 ± 0.25 %**) | 57.84 → 63.24 (**+9.34 ± 0.26 %**) | 1,006.2 → 1,015.4 (**+0.92 ± 0.04 %**) | 73.83 → 78.38 (**+6.16 ± 0.11 %**) | none |
+| After 8 keeps (`2026-12-05 12:55`) | `ed51ea530` | 59.35 → 65.21 (**+9.88 ± 0.25 %**) | 57.84 → 63.24 (**+9.34 ± 0.26 %**) | 1,006.1 → 1,015.4 (**+0.92 ± 0.04 %**) | 73.83 → 78.38 (**+6.16 ± 0.11 %**) | none |
 | After 11 keeps (`2026-12-06 09:30`) | `85583b6f3` | 59.37 → 66.23 (**+11.55 ± 0.34 %**) | 57.92 → 64.32 (**+11.07 ± 0.40 %**) *(noisy)* | 1,005.3 → 1,044.2 (**+3.87 ± 0.05 %**) | 73.83 → 78.44 (**+6.24 ± 0.10 %**) | `decode-10k` (SE 0.401 %) |
 | After 14 keeps (`2026-12-08 05:26`) | `4d71c2039` | 59.94 → 68.32 (**+13.98 ± 0.45 %**) *(noisy)* | 58.23 → 66.58 (**+14.35 ± 0.42 %**) *(noisy)* | 1,005.9 → 1,052.0 (**+4.58 ± 0.03 %**) | 74.27 → 79.70 (**+7.32 ± 0.13 %**) | `decode-short` (SE 0.45 %), `decode-10k` (SE 0.42 %, base CV 1.04 %) |
 | **After 17 keeps (`2026-12-08 09:51`, cleanest quiet run)** | **`c17626c71`** | **59.08 → 67.82 (+14.81 ± 0.29 %)** | **57.39 → 65.90 (+14.83 ± 0.39 %)** | **1,005.1 → 1,060.4 (+5.50 ± 0.03 %)** | **73.47 → 79.02 (+7.55 ± 0.18 %)** | **none** |
@@ -128,6 +235,8 @@ All quality runs used `llama-server -c 65536 -np 1`, MTP off, `UD-Q4_K_XL`, pinn
 | `2026-12-08 09:52` | `c17626c71` (17 keeps) | off | PASS | 37/50 (0 disc) | 79/100 · 131/154 (0 disc) | 65/65 & 65/65 IDENTICAL | 65.9 / 65.7 |
 | **`2026-12-08 14:00`** | **`7521efd5e` (all 18 keeps)** | **off** | **PASS** | **37/50 (50/50 identical)** | **79/100 · 131/154 (100/100 identical)** | **65/65 & 65/65 IDENTICAL** | **68.1 / 68.2** |
 
+*(Re-checked on 2026-12-18 against the stored run files: the verdicts, scores and tok/s above match the run summaries; every tuned row and the repeat stock run have all 50 GPQA and all 100 IFEval generations identical to their reference (raw text, reasoning and final content), also the rows above that only say "0 disc"; and in the long-context column every row has 65/65 SHA-256 logit-row hashes equal to the stock reference's, for both the 20k and 32k fixtures.)*
+
 *(Before seeding upstream IFEval's unseeded `random.choice` on item 1122, two unrescored runs showed a 1-item scorer flip—78 vs 79 on `85583b6f3` and 80 vs 79 on `a03e42f80`—despite identical generated text; see [docs/measurement.md](measurement.md#3-end-to-end-quality-checkpoint-gpqa-diamond-50-and-ifeval-100).)*
 
 ---
@@ -235,7 +344,7 @@ Measured on unmodified stock `llama.cpp` `59b716523` (`UD-Q4_K_XL`, `llama-perpl
 
 ## Parked: numerical lane calibration (2026-12-06 and 12-08)
 
-All 18 released patches live on the **exact lane** (the checked logit rows and specified MTP artifacts matched stock `59b716523` for our fixed fixtures at the same shapes). To see if we could safely open a **numerical lane** for reduction-reordering kernels (such as alternative `RMS_NORM+MUL` reductions), we built a two-stage calibration:
+All released patches live on the **exact lane** (the checked logit rows and specified MTP artifacts matched the stock build of the same `llama.cpp` version for our fixed fixtures at the same shapes). To see if we could safely open a **numerical lane** for reduction-reordering kernels (such as alternative `RMS_NORM+MUL` reductions), we built a two-stage calibration:
 
 1. **Local isolated replay (`cal-02`, 2026-12-06, `RMS_NORM+MUL` shadow):** **PASSED** on 1,920 natural fixtures (even layers) + 24 synthetic edge canaries + 2,060 odd-layer holdout fixtures. Natural benign reduction reorders (`cal-xor`, `cal-seq`, `cal-shuf`) stayed at `worst_row_rel_l2 ≤ 1.798e-7` (`max_abs ≤ 7.378e-6`), separating from planted faults (`fault-no-eps`, `fault-gamma-stream`, `drop-tail`, weakest `F = 3.418e-4`) by **1,901×** (`F / B_all`).
 2. **Whole-model end-to-end calibration (`numerical-e2e-01`, 2026-12-08, 6 fit prompts, 54 launches):** **HOLD (exit 2); holdout suite untouched.** Zero controls (`stock2`, `ident`) were 0 everywhere, and every variant was deterministic, **but benign reduction reorders amplified through 40 layers + MoE routing/hyper-connections past the weakest planted fault (`fault-half-acc`)**:

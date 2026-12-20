@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 06:18:03 +0000
+Subject: [PATCH] metal: compute four rows per SIMD group in K=512 Q4_K MoE
+ down matvec
+
+Each K=512 Q4_K down row holds two 256-weight blocks. Stock gives the four 8-lane groups of a SIMD group block offsets 0..3, so the upper half of every SIMD group has no block to work on. Those lanes now compute a second pair of output rows with the same per-lane code, and a shuffle puts their partial sums back into the lanes where stock holds them, so the final 32-lane sum adds the same terms in the same order. At 2048 rows and eight experts the grid halves from 512 to 256 threadgroups per expert, still 64 threads each; the weight bytes read are the same. This extends patch 07 (Q5_K, same idea) to Q4_K, whose block-to-lane layout is different. In UD-IQ4_XS the 40 main layers' expert down projection is Q4_K; UD-Q4_K_XL uses Q5_K and Q6_K there, so this patch is aimed at UD-IQ4_XS.
+
+Measured (M3 Max, 5 pairs vs base 7521efd5e9ae, exact lane, UD-IQ4_XS, llama.cpp b12973): decode-short +0.63% (SE 0.79), decode-10k +0.20% (SE 0.75), prefill-10k +0.01% (SE 0.05), decode-mtp +2.12% (SE 0.21). [noisy: decode-short,decode-10k]
+
+Candidate: astra-iq4xs-001
+Lane: exact
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  5 +++++
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 27 +++++++++++++++++------
+ 2 files changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index ebfefd4f4..b4d727606 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1576,6 +1576,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+             {
+                 nsg = N_SG_Q4_K;
+                 nr0 = N_R0_Q4_K;
++                // Use the otherwise idle lanes for a second set of rows.
++                if (ne00 == 512 && ne01 % (2*nr0*nsg) == 0) {
++                    nr0 *= 2;
++                    suffix = "_packed";
++                }
+             } break;
+         case GGML_TYPE_Q5_K:
+             {
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index fe9e0081c..e2d129918 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1870,7 +1870,7 @@ kernel void kernel_mul_mv_q3_K_f32(
+     kernel_mul_mv_q3_K_f32_impl<N_R0_Q3_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
+-template<int nr0, typename args_t>
++template<int nr0, typename args_t, bool pack_rows = false>
+ void kernel_mul_mv_q4_K_f32_impl(
+         args_t args,
+         device const char * src0,
+@@ -1886,7 +1886,7 @@ void kernel_mul_mv_q4_K_f32_impl(
+     constexpr uint16_t kmask2 = 0x0f0f;
+     constexpr uint16_t kmask3 = 0xc0c0;
+ 
+-    const short ix = tiisg/8;  // 0...3
++    const short ix = (pack_rows ? tiisg%16 : tiisg)/8;
+     const short it = tiisg%8;  // 0...7
+     const short iq = it/4;     // 0 or 1
+     const short ir = it%4;     // 0...3
+@@ -1897,12 +1897,13 @@ void kernel_mul_mv_q4_K_f32_impl(
+     const int r1 = tgpig.y;
+     const int im = tgpig.z;
+ 
+-    const int first_row = (r0 * NSG + sgitg) * nr0;
++    const short row_set = pack_rows ? tiisg/16 : 0;
++    const int first_row = (r0 * NSG + sgitg) * (pack_rows ? 2*nr0 : nr0);
+ 
+     const uint i12 = im%FC_mul_mv_ne12;
+     const uint i13 = im/FC_mul_mv_ne12;
+ 
+-    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
++    const uint64_t offset0 = (first_row + row_set*nr0)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+     const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+ 
+     device const block_q4_K * x = (device const block_q4_K *) (src0 + offset0);
+@@ -1971,9 +1972,20 @@ void kernel_mul_mv_q4_K_f32_impl(
+     device float * dst_f32 = (device float *) dst + (int64_t)im*args.ne0*args.ne1 + (int64_t)r1*args.ne0;
+ 
+     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
+-        float sum_all = simd_sum(sumf[row]);
+-        if (tiisg == 0) {
+-            dst_f32[first_row + row] = sum_all;
++        if (pack_rows) {
++            // Restore the stock lane positions and its inactive lanes before each reduction.
++            const float other = simd_shuffle_xor(sumf[row], 16);
++            const float lo = simd_sum(row_set == 0 ? sumf[row] : 0.f);
++            const float hi = simd_sum(row_set == 0 ? other     : 0.f);
++            if (tiisg == 0) {
++                dst_f32[first_row + row]       = lo;
++                dst_f32[first_row + nr0 + row] = hi;
++            }
++        } else {
++            float sum_all = simd_sum(sumf[row]);
++            if (tiisg == 0) {
++                dst_f32[first_row + row] = sum_all;
++            }
+         }
+     }
+ }
+@@ -4015,6 +4027,7 @@ template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
+ template [[host_name("kernel_mul_mv_id_q3_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q3_K_f32_impl   <N_R0_Q3_K>>>;
+ template [[host_name("kernel_mul_mv_id_q4_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q4_K_f32_impl   <N_R0_Q4_K>>>;
++template [[host_name("kernel_mul_mv_id_q4_K_f32_packed")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q4_K_f32_impl   <N_R0_Q4_K, ggml_metal_kargs_mul_mv, true>>>;
+ template [[host_name("kernel_mul_mv_id_q5_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q5_K_f32_impl   <N_R0_Q5_K>>>;
+ template [[host_name("kernel_mul_mv_id_q5_K_f32_nb2")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q5_K_f32_nb2_impl<2>>>;
+ template [[host_name("kernel_mul_mv_id_q6_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q6_K_f32_impl   <N_R0_Q6_K>>>;
+-- 
+2.54.0 (Apple Git-157)
+
