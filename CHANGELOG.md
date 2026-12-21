@@ -2,6 +2,15 @@
 
 Versions follow the scheme in the [README](README.md#versions-and-updates): this patch set's own Semantic Version, with the pinned upstream `llama.cpp` base in the build metadata (`+llama.cpp-b12973`, `+llama.cpp-v1.2.0`; the patched server's `--version` build number counts git commits, so it is not an upstream release number: `b12991` on `b12973`, `build 13389` on `v1.2.0`, on a full-history clone).
 
+## v1.1.1+llama.cpp-v1.2.0 (2026-12-21)
+
+**Documentation update only.** The 21 patches in `patches/llama.cpp-v1.2.0/` (tree `ee692607f0ff101b4cb03c6cfc707224e1859258`) and the other series are unchanged from `v1.1.0`.
+
+Changed:
+
+- **`UD-IQ4_XS` quality run of the tuned build on `v1.2.0` (2026-12-21, head `7f92a3036`):** QUALITY PASS, GPQA 37/50 and IFEval 77/100, all 150 generations byte-identical to the stock `UD-IQ4_XS` reference run. This replaces the "has not been run" statements in the README, `docs/results.md` and `patches/llama.cpp-v1.2.0/README.md`.
+- Still not done, and still stated as such: the same run with `UD-Q4_K_XL` (only stock `v1.2.0` was run with that quant), `UD-IQ4_XS` timing on `v1.2.0`, thinking-on and MTP-on quality on `v1.2.0`.
+
 ## v1.1.0+llama.cpp-v1.2.0 (2026-12-20)
 
 **Rebase onto `llama.cpp` `v1.2.0` (commit `7b923e60a`), three new patches for `UD-IQ4_XS`, and new measurements.** The 18 patches in `patches/llama.cpp-b12973/` are unchanged and stay available for `59b716523`.
@@ -24,7 +33,7 @@ Changed:
 - **`UD-IQ4_XS` is the recommended quant from `v1.1`** (decision of 2026-12-20); `UD-Q4_K_XL` was the reference through `v1.0.x`, and the older numbers stay on it. The serving examples now use `UD-IQ4_XS`.
 - README: intro, headline results, compatibility table, correctness section and blind spots now cover two bases and two quants.
 
-**`UD-IQ4_XS` on `v1.2.0` (2026-12-20):** stock `v1.2.0`'s outputs on `UD-IQ4_XS` equal stock `b12973`'s on all 33 gate fixtures except the MTP draft head (the intended `v1.2.0` change); the 21-patch build (`7f92a3036`) is byte-identical to stock `v1.2.0` on `UD-IQ4_XS` on 62/62 gate comparisons over 2 passes and on the 20k/32k checks. A GPQA/IFEval run of the tuned build on `v1.2.0` has not been run yet; on `b12973` the tuned `UD-IQ4_XS` head passed (GPQA 37/50, IFEval 77/100, all 150 generations identical to stock).
+**`UD-IQ4_XS` on `v1.2.0` (2026-12-20):** stock `v1.2.0`'s outputs on `UD-IQ4_XS` equal stock `b12973`'s on all 33 gate fixtures except the MTP draft head (the intended `v1.2.0` change); the 21-patch build (`7f92a3036`) is byte-identical to stock `v1.2.0` on `UD-IQ4_XS` on 62/62 gate comparisons over 2 passes and on the 20k/32k checks. A GPQA/IFEval run of the tuned build on `v1.2.0` had not been run at the time of `v1.1.0` (done in `v1.1.1`, above); on `b12973` the tuned `UD-IQ4_XS` head passed (GPQA 37/50, IFEval 77/100, all 150 generations identical to stock).
 
 Not checked on `v1.2.0`: the quality of the 21-patch build itself (either quant), `UD-IQ4_XS` timing, thinking on, MTP on, the slot-cache setting, MTP answer quality (`v1.2.0` changed the MTP draft head, PR `#33778`).
 
